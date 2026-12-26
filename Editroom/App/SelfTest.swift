@@ -71,6 +71,16 @@ enum SelfTest {
             }
             return
         }
+        // `Editroom --loop-probe <file>`: plays a 3-second timeline of that one file with Loop on, ticking as the viewer
+        // does, and reports every time the playhead goes backwards (once per loop is right; more is flicker).
+        if let i = args.firstIndex(of: "--loop-probe"), args.count > i + 1 {
+            let file = URL(fileURLWithPath: args[i + 1])
+            Task { @MainActor in
+                await loopProbe(file)
+                exit(0)
+            }
+            return
+        }
         guard let i = args.firstIndex(of: "--selftest"), args.count > i + 2 else { return }
         let mediaDir = URL(fileURLWithPath: args[i + 1])
         let outDir = URL(fileURLWithPath: args[i + 2])
@@ -78,6 +88,118 @@ enum SelfTest {
             await run(mediaDir: mediaDir, outDir: outDir)
             exit(0)
         }
+    }
+
+    /// Pasting a section works even when no controls for it are visible yet.
+    private static func checkInspectorPaste() -> Bool {
+        var p = Project()
+        p.videoTracks[1].locked = true
+        let v = p.videoTracks[0].id
+        var source = Clip(trackID: v, kind: .video, start: 0, duration: 2)
+        source.grain = FilmGrain(amount: 73, size: 22, roughness: 16, chroma: 42)
+        source.grade = ColorGrade()
+        source.grade?.exposure = 0.65
+        source.hueSaturation = HueSaturation()
+        var plain = Clip(trackID: v, kind: .image, start: 2, duration: 2)
+        plain.levels = LevelsAdjust()
+        var existing = Clip(trackID: v, kind: .video, start: 4, duration: 2)
+        existing.grain = FilmGrain(on: false)
+        let solid = Clip(trackID: v, kind: .solid, start: 6, duration: 2)
+        let title = Clip(trackID: v, kind: .text, start: 8, duration: 2)
+        let locked = Clip(trackID: p.videoTracks[1].id, kind: .video, start: 0, duration: 2)
+        let audio = Clip(trackID: p.audioTracks[0].id, kind: .audio, start: 0, duration: 2)
+        p.clips = [source, plain, existing, solid, title, locked, audio]
+        let m = EditorModel()
+        m.load(p, url: nil)
+        m.selection = [plain.id]
+        guard m.pasteableSection == nil else { return false }
+        m.copySection(.grain, from: source)
+        guard m.pasteableSection == .grain else { return false }
+        m.pasteSection(.grain)
+        guard m.project.clip(plain.id)?.grain == source.grain, m.project.clip(plain.id)?.grade == nil else { return false }
+        m.undo()
+        m.copySection(.grade, from: source)
+        m.selection = [title.id, locked.id, audio.id]
+        guard m.pasteableSection == nil else { return false }
+        m.selection = [plain.id, existing.id, solid.id, title.id, locked.id, audio.id]
+        guard m.pasteableSection == .grade, !m.hasSectionCopy(.grain) else { return false }
+        // Copy Grain after Grade. A stale Paste Grade command must do nothing.
+        m.copySection(.grain, from: source)
+        guard m.pasteableSection == .grain, !m.canPasteGrade else { return false }
+        m.pasteGrade()
+        guard m.project.clips == p.clips else { return false }
+        m.pasteSection(.grain)
+        guard [plain, existing, solid].allSatisfy({ m.project.clip($0.id)?.grain == source.grain }),
+              [title, locked, audio].allSatisfy({ m.project.clip($0.id) == $0 }) else { return false }
+        m.undo()
+        guard m.project.clips == p.clips else { return false }
+        m.selection = [plain.id, existing.id, solid.id]
+        m.copySection(.grade, from: source)
+        m.pasteGrade()
+        guard m.project.clip(plain.id)?.grade == source.grade, m.project.clip(existing.id)?.grade == source.grade,
+              m.project.clip(plain.id)?.hueSaturation == nil, m.project.clip(plain.id)?.levels == plain.levels,
+              m.project.clip(solid.id)?.grade == nil else { return false }
+        m.selection = [source.id]
+        m.copyGrade()
+        m.selection = [plain.id]
+        guard m.canPasteGrade, m.pasteableSection == .grade else { return false }
+        m.pasteSection(.grade)
+        guard m.project.clip(plain.id)?.levels == nil, m.project.clip(plain.id)?.hueSaturation == source.hueSaturation else { return false }
+        m.selection = [source.id]
+        m.copyProperties()
+        m.selection = [plain.id]
+        guard m.canPasteProperties, m.pasteableSection == nil, !m.canPasteGrade else { return false }
+        m.pasteProperties()
+        guard m.project.clip(plain.id)?.grain == source.grain, m.project.clip(plain.id)?.grade == source.grade else { return false }
+        m.undo()
+        var sound = audio
+        sound.eq = Equalizer(-1, 2, 4)
+        m.copySection(.equalizer, from: sound)
+        guard !m.canPasteProperties, m.pasteableSection == nil else { return false }
+        m.pasteProperties()
+        guard m.project.clip(plain.id)?.grain == nil else { return false }
+        m.selection = [plain.id, audio.id]
+        m.pasteSection(.equalizer)
+        return m.project.clip(audio.id)?.eq == sound.eq && m.project.clip(plain.id)?.eq == nil
+    }
+
+    @MainActor
+    private static func checkMultiReverse() -> Bool {
+        var p = Project()
+        let asset = MediaAsset(path: "/tmp/editroom-selftest/reverse.mov", name: "reverse.mov", kind: .video,
+                               duration: 10, width: 1920, height: 1080, fps: 30, hasAudio: true)
+        p.assets = [asset]
+        for (start, duration) in [(2.0, 3.0), (6.0, 1.0)] {
+            let link = UUID()
+            for track in [p.videoTracks[0], p.audioTracks[0]] {
+                p.clips.append(Clip(trackID: track.id, kind: track.kind == .video ? .video : .audio,
+                                    assetID: asset.id, start: start, duration: duration, sourceStart: 1, linkID: link))
+            }
+        }
+        let model = EditorModel()
+        model.load(p, url: nil)
+        model.selection = Set(p.clips.prefix(3).map(\.id))
+        model.reverseSelection()
+        let reversed = model.project.clips
+        let inPlace = reversed.allSatisfy(\.playsBackwards) && reversed.map(\.start) == [2, 2, 6, 6]
+            && reversed.map(\.sourceStart) == [6, 6, 8, 8]
+        model.reverseSelection()
+        let restored = model.project.clips == p.clips
+        model.reverseSelection(asGroup: true)
+        let group = model.project.clips.map(\.start) == [4, 4, 2, 2] && model.project.clips.allSatisfy(\.playsBackwards)
+        model.undo()
+        let undone = model.project.clips == p.clips
+        p.clips.append(Clip(trackID: p.videoTracks[0].id, kind: .solid, start: 5, duration: 1))
+        model.load(p, url: nil)
+        model.selection = Set(p.clips.prefix(4).map(\.id))
+        guard inPlace, restored, group, undone, !model.canReverseAsGroup else { return false }
+        p.clips[0].reversed = true
+        p.clips[1].reversed = true
+        p.audioTracks[0].locked = true
+        model.load(p, url: nil)
+        model.selection = [p.clips[0].id, p.clips[2].id]
+        model.reverseSelection()
+        return model.project.clips.map(\.isReversed) == [false, true, true, false, false]
     }
 
     @MainActor
@@ -238,23 +360,28 @@ enum SelfTest {
         }
     }
 
-    private static func log(_ s: String) {
+    static func log(_ s: String) {
         FileHandle.standardError.write((s + "\n").data(using: .utf8)!)
     }
 
-    /// A one-second 640×360 test clip whose picture is `value(x)` across (the same down): 10-bit HEVC in HLG (the
+    /// A 640×360 test clip whose picture is `value(x)` across (the same down): 10-bit HEVC in HLG (the
     /// values are the HLG signal), or SDR in Rec.709.
-    private static func makeTestClip(_ url: URL, hlg: Bool, value: (Int) -> Double) async -> Bool {
+    private static func makeTestClip(_ url: URL, hlg: Bool, alphaCodec: AVVideoCodecType? = nil,
+                                     presentationFrames: [Int] = Array(0..<30), value: (Int) -> Double) async -> Bool {
         try? FileManager.default.removeItem(at: url)
         let W = 640, H = 360
         guard let writer = try? AVAssetWriter(outputURL: url, fileType: .mov) else { return false }
         let color: [String: Any] = hlg
             ? [AVVideoColorPrimariesKey: AVVideoColorPrimaries_ITU_R_2020, AVVideoTransferFunctionKey: AVVideoTransferFunction_ITU_R_2100_HLG, AVVideoYCbCrMatrixKey: AVVideoYCbCrMatrix_ITU_R_2020]
             : [AVVideoColorPrimariesKey: AVVideoColorPrimaries_ITU_R_709_2, AVVideoTransferFunctionKey: AVVideoTransferFunction_ITU_R_709_2, AVVideoYCbCrMatrixKey: AVVideoYCbCrMatrix_ITU_R_709_2]
+        var compression: [String: Any] = [:]
+        if alphaCodec != .proRes4444 { compression[AVVideoQualityKey] = 0.95 }
+        if alphaCodec == nil {
+            compression[AVVideoProfileLevelKey] = (hlg ? kVTProfileLevel_HEVC_Main10_AutoLevel : kVTProfileLevel_HEVC_Main_AutoLevel) as String
+        }
         let input = AVAssetWriterInput(mediaType: .video, outputSettings: [
-            AVVideoCodecKey: AVVideoCodecType.hevc, AVVideoWidthKey: W, AVVideoHeightKey: H,
-            AVVideoCompressionPropertiesKey: [AVVideoProfileLevelKey: (hlg ? kVTProfileLevel_HEVC_Main10_AutoLevel : kVTProfileLevel_HEVC_Main_AutoLevel) as String,
-                                              AVVideoQualityKey: 0.95],
+            AVVideoCodecKey: alphaCodec ?? AVVideoCodecType.hevc, AVVideoWidthKey: W, AVVideoHeightKey: H,
+            AVVideoCompressionPropertiesKey: compression,
             AVVideoColorPropertiesKey: color])
         let adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: input, sourcePixelBufferAttributes: [
             kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_64RGBAHalf, kCVPixelBufferWidthKey as String: W, kCVPixelBufferHeightKey as String: H])
@@ -269,7 +396,7 @@ enum SelfTest {
             return UInt16(min(0x7BFF, (UInt32(exp) << 10 | man >> 13) + ((man >> 12) & 1)))
         }
         let columns = (0..<W).map { half(Float(value($0))) }
-        for f in 0..<30 {
+        for f in presentationFrames {
             while !input.isReadyForMoreMediaData { try? await Task.sleep(nanoseconds: 2_000_000) }
             guard let pool = adaptor.pixelBufferPool else { return false }
             var pb: CVPixelBuffer?
@@ -277,8 +404,15 @@ enum SelfTest {
             guard let b = pb else { return false }
             CVPixelBufferLockBaseAddress(b, [])
             let base = CVPixelBufferGetBaseAddress(b)!.assumingMemoryBound(to: UInt16.self), row = CVPixelBufferGetBytesPerRow(b) / 2
-            for y in 0..<H { for x in 0..<W { let p = base + y * row + x * 4; p[0] = columns[x]; p[1] = columns[x]; p[2] = columns[x]; p[3] = 0x3C00 } }
+            for y in 0..<H { for x in 0..<W {
+                let p = base + y * row + x * 4
+                p[0] = columns[x]; p[1] = columns[x]; p[2] = columns[x]
+                p[3] = alphaCodec == nil ? 0x3C00 : (x < W / 6 ? 0 : (x < W / 3 ? 0x3800 : 0x3C00))
+            } }
             CVPixelBufferUnlockBaseAddress(b, [])
+            if alphaCodec != nil {
+                CVBufferSetAttachment(b, kCVImageBufferAlphaChannelModeKey, kCVImageBufferAlphaChannelMode_PremultipliedAlpha, .shouldPropagate)
+            }
             CVBufferSetAttachment(b, kCVImageBufferColorPrimariesKey, hlg ? kCVImageBufferColorPrimaries_ITU_R_2020 : kCVImageBufferColorPrimaries_ITU_R_709_2, .shouldPropagate)
             CVBufferSetAttachment(b, kCVImageBufferTransferFunctionKey, hlg ? kCVImageBufferTransferFunction_ITU_R_2100_HLG : kCVImageBufferTransferFunction_ITU_R_709_2, .shouldPropagate)
             CVBufferSetAttachment(b, kCVImageBufferYCbCrMatrixKey, hlg ? kCVImageBufferYCbCrMatrix_ITU_R_2020 : kCVImageBufferYCbCrMatrix_ITU_R_709_2, .shouldPropagate)
@@ -287,6 +421,209 @@ enum SelfTest {
         input.markAsFinished()
         await writer.finishWriting()
         return writer.status == .completed
+    }
+
+    /// #68: saved 29.97 cuts could select the incoming clip a tick before its track
+    /// started. Check the exported picture, including a real one-frame gap and audio
+    /// that ends on the same edit as the last video clip.
+    private static func checkFractionalCuts(_ out: URL, media: MediaStore, audio: MediaAsset) async -> Bool {
+        let dark = out.appendingPathComponent("cut-dark.mov"), light = out.appendingPathComponent("cut-light.mov")
+        guard await makeTestClip(dark, hlg: false, value: { _ in 0.12 }),
+              await makeTestClip(light, hlg: false, value: { _ in 0.85 }),
+              let a = await media.importFile(dark), let b = await media.importFile(light) else { return false }
+        var p = Project()
+        p.width = 320; p.height = 180; p.fps = 29.97
+        p.assets = [a, b, audio]
+        let v = p.videoTracks[0].id
+        p.clips = [
+            Clip(trackID: v, kind: .video, assetID: a.id, start: 271 / p.fps, duration: 4 / p.fps),
+            Clip(trackID: v, kind: .video, assetID: b.id, start: 275 / p.fps, duration: 4 / p.fps, sourceStart: 0.2),
+            Clip(trackID: v, kind: .video, assetID: a.id, start: 280 / p.fps, duration: 1 / p.fps),
+            Clip(trackID: p.audioTracks[0].id, kind: .audio, assetID: audio.id, start: 271 / p.fps, duration: 10 / p.fps)
+        ]
+        let url = out.appendingPathComponent("fractional-cuts.mp4")
+        guard let data = try? JSONEncoder().encode(SavedDocument(project: p)),
+              let saved = try? JSONDecoder().decode(SavedDocument.self, from: data),
+              await export(saved.project, media, ExportSettings(), to: url) else { return false }
+        let asset = AVURLAsset(url: url)
+        guard let track = try? await asset.loadTracks(withMediaType: .video).first,
+              let reader = try? AVAssetReader(asset: asset) else { return false }
+        let output = AVAssetReaderTrackOutput(track: track, outputSettings: [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange])
+        reader.add(output)
+        guard reader.startReading() else { return false }
+        var luma: [Int] = []
+        while let sample = output.copyNextSampleBuffer(), let image = sample.imageBuffer {
+            CVPixelBufferLockBaseAddress(image, .readOnly)
+            defer { CVPixelBufferUnlockBaseAddress(image, .readOnly) }
+            guard let plane = CVPixelBufferGetBaseAddressOfPlane(image, 0) else { return false }
+            let row = CVPixelBufferGetHeightOfPlane(image, 0) / 2, col = CVPixelBufferGetWidthOfPlane(image, 0) / 2
+            luma.append(Int(plane.load(fromByteOffset: row * CVPixelBufferGetBytesPerRowOfPlane(image, 0) + col, as: UInt8.self)))
+        }
+        return reader.status == .completed && luma.count == 281 && luma[274] > 32
+            && luma[275...278].allSatisfy { $0 > luma[274] + 40 }
+            && luma[279] < 32 && abs(luma[280] - luma[274]) < 8
+    }
+
+    /// A screen recording holds a picture across a long pause and a cache page boundary.
+    /// At a cut, forward and reverse playback select opposite sides of the boundary.
+    private static func checkScrubTiming(_ out: URL) async -> Bool {
+        let url = out.appendingPathComponent("scrub-timing.mov")
+        let frames = [0, 1, 5, 9, 28, 29, 116, 132, 133]
+        guard await makeTestClip(url, hlg: false, presentationFrames: frames, value: { _ in 0.5 }),
+              let first = await ScrubCache.build(url, duration: 4.5),
+              let second = await ScrubCache.build(url, duration: 4.5, page: 1) else { return false }
+        guard await checkHoverOrdering(url) else { return false }
+        let boundary = 28.0 / 30
+        return first.times.count == 7 && first.index(at: 0) == 0
+            && first.index(at: 0.9) == 3 && first.index(at: boundary) == 4
+            && first.index(at: boundary, backwards: true) == 3
+            && first.index(at: 3.99) == 6
+            && second.times.first.map { $0 <= 4 } == true
+            && second.index(at: 4.39) == 0 && second.index(at: 4.4) == 1
+            && second.index(at: 4.4, backwards: true) == 0
+    }
+
+    /// Deliver file reads out of order, including one failed decode and an exit
+    /// event from a tile that no longer owns the viewer.
+    private static func checkHoverOrdering(_ url: URL) async -> Bool {
+        final class Reader: FrameGrabber {
+            typealias Reply = @Sendable (CGImage?, CMTime, (any Error)?) -> Void
+            var replies: [Reply] = []
+            func generateCGImageAsynchronously(for requestedTime: CMTime, completionHandler handler: @escaping Reply) {
+                replies.append(handler)
+            }
+            func cancelAllCGImageGeneration() {}
+        }
+        let media = MediaStore(), preview = SourcePreviewState(), reader = Reader()
+        guard let asset = await media.importFile(url), let rt = media.runtimes[asset.id],
+              let image = CGContext(data: nil, width: 8, height: 8, bitsPerComponent: 8, bytesPerRow: 32,
+                                    space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)?.makeImage()
+        else { return false }
+        media.scrubCache.forget(asset.id)
+        rt.viewerGenerator = reader
+        rt.secondViewerGenerator = reader
+        let a = UUID(), b = UUID()
+        var shown = [Double]()
+        func hover(_ owner: UUID, _ t: Double) {
+            preview.hover(asset, at: t, media: media, owner: owner) { _ in shown.append(t) }
+        }
+        hover(a, 0); hover(a, 2); hover(a, 1)
+        guard reader.replies.count == 3 else { return false }
+        reader.replies[2](image, .zero, nil)
+        reader.replies[1](image, .zero, nil)
+        reader.replies[0](image, .zero, nil)
+        for _ in 0..<20 where shown.isEmpty { try? await Task.sleep(nanoseconds: 2_000_000) }
+        guard shown == [1], preview.current?.time == 1 else { return false }
+        hover(b, 0.2); hover(b, 1.2); hover(b, 2.2)
+        preview.endHover(owner: a)
+        guard reader.replies.count == 5 else { return false }
+        reader.replies[3](nil, .invalid, nil)
+        for _ in 0..<20 where reader.replies.count < 6 { try? await Task.sleep(nanoseconds: 2_000_000) }
+        guard reader.replies.count == 6 else { return false }
+        reader.replies[5](image, .zero, nil)
+        for _ in 0..<20 where shown.count < 2 { try? await Task.sleep(nanoseconds: 2_000_000) }
+        preview.endHover(owner: b)
+        reader.replies[4](image, .zero, nil)
+        await Task.yield()
+        return shown == [1, 2.2] && preview.current == nil
+    }
+
+    static func loopProbe(_ file: URL) async {
+        await BaseVideo.load()
+        let m = EditorModel()
+        var p = Project()
+        p.width = 1920; p.height = 1080; p.fps = 30
+        p.settingsLocked = true
+        m.load(p, url: nil)
+        try? await Task.sleep(nanoseconds: 300_000_000)
+        let got: [MediaAsset] = await withCheckedContinuation { c in m.importFiles([file], offerMatch: false) { c.resume(returning: $0) } }
+        guard let a = got.first else { log("LOOP PROBE can't import \(file.lastPathComponent)"); return }
+        let dur = 3.0
+        // A video with sound gets its sound too (as placed by hand), unless --silent.
+        let sound = a.hasAudio && !CommandLine.arguments.contains("--silent")
+        m.mutate { p in
+            var v = Clip(trackID: p.videoTracks[0].id, kind: a.kind == .image ? .image : .video, assetID: a.id, start: 0, duration: dur)
+            var clips = [v]
+            if sound {
+                let link = UUID()
+                v.linkID = link
+                clips = [v, Clip(trackID: p.audioTracks[0].id, kind: .audio, assetID: a.id, start: 0, duration: dur, linkID: link)]
+            }
+            p.clips = clips
+        }
+        let wasLoop = m.loop
+        m.loop = true
+        try? await Task.sleep(nanoseconds: 1_500_000_000)
+        m.togglePlay()
+        var samples: [(at: Double, playhead: Double)] = []
+        let t0 = CACurrentMediaTime()
+        while CACurrentMediaTime() - t0 < 10 {
+            m.tick()
+            _ = m.engine.pullFrame()
+            samples.append((CACurrentMediaTime() - t0, m.playhead))
+            try? await Task.sleep(nanoseconds: 16_666_667)
+        }
+        m.togglePlay()
+        m.loop = wasLoop
+        var jumps: [String] = []
+        for k in 1..<samples.count where samples[k].playhead < samples[k - 1].playhead - 0.001 {
+            jumps.append(String(format: "%.2fs: %.3f → %.3f", samples[k].at, samples[k - 1].playhead, samples[k].playhead))
+        }
+        log("LOOP PROBE \(a.kind)\(sound ? " with sound" : "") \(dur)s timeline: \(jumps.count) backwards jumps in 10s (about 3 is right) loopsItself=\(m.engine.loopsItself)")
+        for j in jumps.prefix(40) { log("  " + j) }
+        // Around the first loop, every tick.
+        if let first = samples.firstIndex(where: { $0.at > dur - 0.3 }) {
+            log("  ticks around the first loop: " + samples[first..<min(samples.count, first + 40)].map { String(format: "%.3f", $0.playhead) }.joined(separator: " "))
+        }
+    }
+
+    /// Transparent footage (ProRes 4444, HEVC with alpha) over a blue solid keeps the blue showing through, in
+    /// playback, scrubbing and export; opaque HEVC is the control. Columns: clear, half, then four opaque greys.
+    private static func alphaCheck(_ out: URL) async -> Bool {
+        var good = true
+        for codec in [AVVideoCodecType.proRes4444, .hevcWithAlpha, .hevc] {
+            let alpha = codec != .hevc, name = codec.rawValue
+            let want = [(0, 0, alpha ? 255 : 0), (128, 128, alpha ? 255 : 128), (0, 0, 0), (255, 255, 255), (64, 64, 64), (191, 191, 191)]
+            func check(_ label: String, _ pixels: [(Int, Int, Int)]?) {
+                let worst = pixels.flatMap { px in px.count == want.count
+                    ? zip(px, want).map { max(abs($0.0 - $1.0), abs($0.1 - $1.1), abs($0.2 - $1.2)) }.max() : nil } ?? 999
+                log("ALPHA \(worst <= 16 ? "OK" : "FAIL") \(name) \(label) error=\(worst)")
+                good = good && worst <= 16
+            }
+            let url = out.appendingPathComponent("alpha-\(name).mov")
+            let media = MediaStore()
+            guard await makeTestClip(url, hlg: false, alphaCodec: alpha ? codec : nil, value: { [0.0, 0.5, 0, 1, 0.25, 0.75][min(5, $0 * 6 / 640)] }),
+                  let asset = await media.importFile(url), media.runtimes[asset.id]?.hasAlpha == alpha else {
+                log("ALPHA FAIL \(name) make/import"); good = false; continue
+            }
+            var p = Project()
+            p.width = 640; p.height = 360; p.fps = 30
+            p.assets = [asset]
+            var blue = Clip(trackID: p.videoTracks[0].id, kind: .solid, start: 0, duration: 1)
+            blue.color = RGBA(r: 0, g: 0, b: 1, a: 1)
+            p.clips = [blue, Clip(trackID: p.videoTracks[1].id, kind: .video, assetID: asset.id, start: 0, duration: 1)]
+            check("playback", FormatCheck.frame(p, media: media))
+            let size = CGSize(width: 640, height: 360)
+            if let store = await ScrubCache.build(url, duration: 1), let range = store.ranges.first,
+               let image = CIImage(data: store.data.subdata(in: range), options: [.colorSpace: NSNull()]),
+               let built = CompositionBuilder.build(project: p, media: media, renderSize: size, includeAudio: false),
+               let cg = TimelineCompositor.context.createCGImage(TimelineCompositor.compose(built.scrubInstruction, at: 0.5, output: size) { _, _ in image },
+                                                                 from: CGRect(origin: .zero, size: size), format: .RGBA8, colorSpace: CGColorSpace(name: CGColorSpace.sRGB)!) {
+                check("scrub", FormatCheck.sample(cg))
+            } else { check("scrub", nil) }
+            // Exported larger, so the upscale path is covered too.
+            p.width = 1280; p.height = 720
+            var settings = ExportSettings()
+            settings.includeAudio = false
+            let exported = out.appendingPathComponent("alpha-\(name).mp4")
+            if await export(p, media, settings, to: exported), let a = await media.importFile(exported) {
+                p.assets = [a]
+                p.clips = [Clip(trackID: p.videoTracks[0].id, kind: .video, assetID: a.id, start: 0, duration: 1)]
+                check("export", FormatCheck.frame(p, media: media))
+            } else { check("export", nil) }
+        }
+        return good
     }
 
     /// A file's video transfer function (HLG, Rec.709...), as its tags say.
@@ -397,6 +734,7 @@ enum SelfTest {
         }
 
         var ok = true
+        var stopRun = false
         var s = ExportSettings()
         ok = await export(project, media, s, to: outDir.appendingPathComponent("edit_h264.mp4")) && ok
         s.codec = .hevc
@@ -424,7 +762,7 @@ enum SelfTest {
         }
         // A dissolve crossfades the sound attached to its clips: the incoming sound starts early under the dissolve on
         // a second composition track, the outgoing one fades out, and both meet at equal power. A dip fades down and up.
-        do {
+        func testAudioCrossfade() async {
             var p = Project()
             p.assets = project.assets
             p.fps = 30
@@ -457,6 +795,7 @@ enum SelfTest {
             ok = ok && pass
             ok = await export(p, media, s, to: outDir.appendingPathComponent("crossfade.wav")) && ok
         }
+        await testAudioCrossfade()
         // Voice Isolation on speech with hiss and hum under it (f_speech.wav): its three sounds are made as long as the file
         // and in time with it, and an enhanced export takes the noise out between words and keeps the speech's level.
         if let speech = project.assets.first(where: { $0.path.hasSuffix("f_speech.wav") }) {
@@ -567,10 +906,52 @@ enum SelfTest {
                        pass ? "OK" : "FAIL", "\(made)", "\(whole)", "\(inTime)", quieter, speechKept, Date().timeIntervalSince(started), length))
             ok = ok && pass
         }
+        // Add Captions with some picked clips captioned and some not: the menu offers Add, and adds the missing ones;
+        // once all have them it offers Remove.
+        if let video = project.assets.first(where: { $0.kind == .video && $0.hasAudio }) {
+            var p = Project()
+            p.assets = [video]
+            let a1 = p.audioTracks[0].id
+            var one = Clip(trackID: a1, kind: .audio, assetID: video.id, start: 0, duration: 1)
+            var two = Clip(trackID: a1, kind: .audio, assetID: video.id, start: 1, duration: 1)
+            let three = Clip(trackID: a1, kind: .audio, assetID: video.id, start: 2, duration: 1)
+            one.captioned = true; two.captioned = true
+            p.clips = [one, two, three]
+            let m = EditorModel()
+            m.load(p, url: nil)
+            m.selection = [one.id, two.id, three.id]
+            let offersAdd = m.captionsMenuTitle == "Add Captions"
+            m.captionsFromMenu()
+            let filled = m.project.clip(three.id)?.captioned == true && m.project.clip(one.id)?.captioned == true
+            let offersRemove = m.captionsMenuTitle == "Remove Captions"
+            let pass = offersAdd && filled && offersRemove
+            log("CAPTIONS MIXED \(pass ? "OK" : "FAIL") offersAdd=\(offersAdd) filled=\(filled) thenRemove=\(offersRemove)")
+            ok = ok && pass
+        }
+        // Locking a track lets go of its picked clips (the inspector can't change them then); a linked clip on another
+        // track stays picked, and unlocking doesn't pick anything again.
+        func testLockDeselects() {
+            var p = Project()
+            let v1 = p.videoTracks[0].id, a1 = p.audioTracks[0].id, link = UUID()
+            let v = Clip(trackID: v1, kind: .video, assetID: UUID(), start: 0, duration: 2, linkID: link)
+            let a = Clip(trackID: a1, kind: .audio, assetID: v.assetID, start: 0, duration: 2, linkID: link)
+            p.clips = [v, a]
+            let m = EditorModel()
+            m.load(p, url: nil)
+            m.selection = [v.id, a.id]
+            m.mutate { $0.updateTrack(v1) { $0.locked = true } }
+            let dropped = m.selection == [a.id]
+            m.undo()
+            let still = m.selection == [a.id]
+            let pass = dropped && still
+            log("LOCK DESELECTS \(pass ? "OK" : "FAIL") dropped=\(dropped) unlockKeeps=\(still)")
+            ok = ok && pass
+        }
+        testLockDeselects()
         // Levels' midtones, as Photoshop's middle value: 2 lifts a mid grey (x^(1/2)), black and white stay; the middle
         // line sits where the input that comes out mid-grey is, and dragging it there gives the value back; projects
         // from before it read as 1.
-        do {
+        func testLevelsMidtones() {
             var lv = LevelsAdjust()
             lv.midtones = 2
             let n = ClipEffects.adjustDimension
@@ -597,9 +978,10 @@ enum SelfTest {
             log("LEVELS MIDTONES \(pass ? "OK" : "FAIL") lifted=\(lifted) (\(String(format: "%.3f", at(n / 2))) want \(String(format: "%.3f", pow(x, 0.5)))) line=\(line) old=\(old) neutral=\(neutral) slider=\(slider) reach=\(reach)")
             ok = ok && pass
         }
+        testLevelsMidtones()
         // Issue #23: a .cube as DJI writes it (a tab after LUT_3D_SIZE, comments and a blank line first, no TITLE), one
         // with tabs between the numbers and a comment after a row, and one in Latin-1 all read; a broken one doesn't.
-        do {
+        func testCubeFiles() {
             var rows = ""
             for b in 0..<2 { for g in 0..<2 { for r in 0..<2 { rows += "\(Double(r)) \(Double(g)) \(Double(b))\n" } } }
             let dji = "# Created by DJI\n# D-Log M to Rec.709\n\nLUT_3D_SIZE\t2\n" + rows
@@ -616,9 +998,10 @@ enum SelfTest {
             log("CUBE FILES \(pass ? "OK" : "FAIL") dji=\(readDJI) tabs=\(readTabs) latin=\(readLatin) broken=\(broken) identity=\(identity)")
             ok = ok && pass
         }
+        testCubeFiles()
         // Issue #22: a dissolve put in without making room (as set_transition did), where the outgoing sound is to play
         // on past the cut but its file's sound ends there. Its fade and the incoming one's must not overlap on one track.
-        do {
+        func testTransitionShortHandles() {
             var p = Project()
             var file = video
             file.duration += 0.036
@@ -638,8 +1021,9 @@ enum SelfTest {
             log("TRANSITION SHORT HANDLES \(pass ? "OK" : "FAIL") built=\(built != nil) rolls=\(rolls)")
             ok = ok && pass
         }
+        testTransitionShortHandles()
         // Speed change on several clips: they stay butted together, and untouched clips are pushed, never overlapped.
-        do {
+        func testSpeedGroup() {
             var p = Project()
             p.assets = project.assets
             let t = p.videoTracks[0].id
@@ -656,9 +1040,10 @@ enum SelfTest {
             log("SPEED GROUP \(pass ? "OK" : "FAIL") fast=\(f) slow=\(sl)")
             ok = ok && pass
         }
+        testSpeedGroup()
         // Speed ramps: 100% → 400% → 100% over 4s of footage. Timing round-trips, the footage stays the
         // same, a split keeps both halves on the same curve, reversing mirrors it, and it exports.
-        do {
+        func testRamp() async {
             var p = Project()
             p.assets = project.assets
             let t = p.videoTracks[0].id, at = p.audioTracks[0].id
@@ -718,8 +1103,36 @@ enum SelfTest {
             log("RAMP \(pass ? "OK" : "FAIL") footage=\(footage) length=\(String(format: "%.2f", rv.duration)) together=\(together) trips=\(trips) ends=\(ends) split=\(split) mirrored=\(mirrored) flat=\(flat) middle=\(middle) (\(String(format: "%.2f", mc.duration))s) export=\(exported) lasts=\(lasts) (\(String(format: "%.2f", seconds)) of \(String(format: "%.2f", p.duration)))")
             ok = ok && pass
         }
+        await testRamp()
+        // Pitch at another speed: a steady speed up to double uses the time-domain method on a composition track of its
+        // own; a ramp or anything faster uses the spectral one, on the track that sound at normal speed is on.
+        func testSpeedPitch() {
+            var p = Project()
+            p.assets = project.assets
+            let au = p.audioTracks[0].id
+            let plain = Clip(trackID: au, kind: .audio, assetID: video.id, start: 0, duration: 1)
+            let fast = Clip(trackID: au, kind: .audio, assetID: video.id, start: 1, duration: 1, sourceStart: 1, speed: 2)
+            let ramped = Clip(trackID: au, kind: .audio, assetID: video.id, start: 2, duration: 2, sourceStart: 3)
+            p.clips = [plain, fast, ramped]
+            p.setRamp(ids: [ramped.id], speed: 4, points: (0, 0.25, 0.75, 1), start: 1, end: 1)
+            func methods(_ p: Project) -> [AVAudioTimePitchAlgorithm?] {
+                let built = CompositionBuilder.build(project: p, media: media, renderSize: CGSize(width: 16, height: 16), includeVideo: false, includeAudio: true)
+                return (built?.audioTracks[au] ?? []).map { id in built?.audioMix?.inputParameters.first { $0.trackID == id }?.audioTimePitchAlgorithm }
+            }
+            var steady = p, ramp = p, normal = p, faster = p
+            steady.clips.removeAll { $0.id == ramped.id }
+            ramp.clips.removeAll { $0.id == fast.id }
+            normal.clips = [plain]
+            faster.clips = [plain, Clip(trackID: au, kind: .audio, assetID: video.id, start: 1, duration: 1, sourceStart: 1, speed: 3)]
+            let both = methods(p), one = methods(steady), other = methods(ramp), none = methods(normal), quick = methods(faster)
+            let pass = both == [.spectral, .timeDomain] && one == [nil, .timeDomain] && other == [.spectral] && none == [nil] && quick == [.spectral]
+            let names = [both, one, other, none, quick].map { $0.map { $0?.rawValue ?? "none" } }
+            log("SPEED PITCH \(pass ? "OK" : "FAIL") both=\(names[0]) steady=\(names[1]) ramp=\(names[2]) normal=\(names[3]) faster=\(names[4])")
+            ok = ok && pass
+        }
+        testSpeedPitch()
         // Zoom/scroll limits: whatever is asked for, the state must stay inside the bars and be stable.
-        do {
+        func testViewLimits() {
             let m = EditorModel()
             m.load(project, url: nil)
             m.view.viewWidth = 1500
@@ -801,6 +1214,7 @@ enum SelfTest {
             log("VIEW LIMITS \(pass ? "OK" : "FAIL")")
             ok = ok && pass
         }
+        testViewLimits()
         // Missing media: a project folder moved as a whole finds its files by relative path, and
         // relinking one file finds the others beside it.
         // It needs two particular files in the media folder; without them it's skipped, not crashed.
@@ -849,7 +1263,7 @@ enum SelfTest {
         }
         // Reload: a file saved over with a shorter one is noticed, opened again, and its clip cut to fit
         // (one undo step); its identity stays.
-        do {
+        func testReload() async {
             let fm = FileManager.default
             let vids = ((try? fm.contentsOfDirectory(at: mediaDir, includingPropertiesForKeys: nil)) ?? [])
                 .filter { $0.pathExtension.lowercased() == "mp4" }
@@ -892,9 +1306,10 @@ enum SelfTest {
                 ok = ok && unchanged && noticed && fitted && undone
             }
         }
+        await testReload()
         // Sticky edges: three butted clips; shortening the first pulls the other two back, and a
         // linked partner follows its clip.
-        do {
+        func testSticky() {
             var p = Project()
             let v = p.videoTracks[0].id, a = p.audioTracks[0].id
             let link = UUID()
@@ -926,10 +1341,12 @@ enum SelfTest {
             log("STICKY \(pulled && grew && sped ? "OK" : "FAIL") pulled=\(pulled) grew=\(grew) speed=\(sped)")
             ok = ok && pulled && grew && sped
         }
-        // Tracks: old files without solo/lock still open; solo silences the others; locked clips are left out.
-        do {
+        testSticky()
+        // Tracks: old files without solo/lock or a name still open; solo silences the others; locked clips are left
+        // out; a name loses the spaces round it, is kept by saving, and a blank one unnames the track.
+        func testTracks() {
             let old = #"{"id":"6F1D8C64-1B2E-4C38-9A6E-0B9C1F6A1B2C","kind":"audio","hidden":false,"muted":false,"gainDB":0}"#
-            let decoded = (try? JSONDecoder().decode(Track.self, from: Data(old.utf8))).map { !$0.solo && !$0.locked } ?? false
+            let decoded = (try? JSONDecoder().decode(Track.self, from: Data(old.utf8))).map { !$0.solo && !$0.locked && $0.name == nil } ?? false
             var p = Project()
             p.audioTracks[1].solo = true
             let solo = !p.isAudible(p.audioTracks[0]) && p.isAudible(p.audioTracks[1])
@@ -938,11 +1355,18 @@ enum SelfTest {
             let b = Clip(trackID: p.videoTracks[1].id, kind: .solid, start: 0, duration: 1)
             p.clips = [a, b]
             let lock = p.unlocked([a.id, b.id]) == [b.id]
-            log("TRACKS \(decoded && solo && lock ? "OK" : "FAIL") decode=\(decoded) solo=\(solo) lock=\(lock)")
-            ok = ok && decoded && solo && lock
+            var music = Track(kind: .audio)
+            music.rename(" Music ")
+            var blank = music
+            blank.rename("  ")
+            let names = music.name == "Music" && blank.name == nil
+                && (try? JSONDecoder().decode(Track.self, from: JSONEncoder().encode(music)))?.name == "Music"
+            log("TRACKS \(decoded && solo && lock && names ? "OK" : "FAIL") decode=\(decoded) solo=\(solo) lock=\(lock) names=\(names)")
+            ok = ok && decoded && solo && lock && names
         }
+        testTracks()
         // Magic history: kept in the project file, newest first and each once, and undo leaves it alone.
-        do {
+        func testHistory() {
             let m = EditorModel()
             m.addMagicPrompt("make a quick cut", tab: .local)
             m.mutate { $0.width = 1280 }
@@ -960,10 +1384,11 @@ enum SelfTest {
             log("HISTORY \(good ? "OK" : "FAIL") order=\(order) file=\(file) opensOld=\(opensOld) capped=\(capped)")
             ok = ok && good
         }
+        testHistory()
         // An AI's edit, played as its result: an AI adds clips one after another, each at full length then
         // trimmed (so played in order every step waits for the last). As a result the new clips all fly in
         // at once, and the show still ends exactly where the AI's edits do.
-        do {
+        func testAiResultShow() {
             var p = Project()
             let v1 = p.videoTracks[0].id, a2 = p.audioTracks[1].id
             let old = Clip(trackID: v1, kind: .solid, start: 0, duration: 3)
@@ -998,9 +1423,10 @@ enum SelfTest {
             log("AI RESULT SHOW \(good ? "OK" : "FAIL") same=\(same) depth=\(depth(resultPlan)) (was \(depth(stepPlan))) tasks=\(resultPlan.tasks.count)")
             ok = ok && good
         }
+        testAiResultShow()
         // Media search in everyday words: "ride" finds a rollercoaster, "party" a celebration, "city" a cityscape;
         // a word nothing means finds nothing.
-        do {
+        func testSearchWords() {
             func tags(_ names: String...) -> SceneTags { SceneTags(tags: names.map { SceneTags.Tag(name: $0, confidence: 0.9, times: [1]) }) }
             let ride = tags("rollercoaster").shows("ride") && tags("amusement park").shows("rides") && tags("carousel").shows("ride")
             let party = tags("celebration").shows("party") && tags("cityscape").shows("city") && tags("surfing").shows("waves")
@@ -1016,9 +1442,10 @@ enum SelfTest {
             log("SEARCH WORDS \(good ? "OK" : "FAIL") ride=\(ride) vehicle=\(vehicle) feelings=\(feelings) described=\(added) everyday=\(party) unchanged=\(still) labels=\(SceneTags.aliases.count)")
             ok = ok && good
         }
+        testSearchWords()
         // @ markers: by name or @marker:, unnamed ones by colour, read as their times (a span, a title's place),
         // and a file of the same name wins over a marker.
-        do {
+        func testMarkerMentions() {
             var p = Project()
             p.clips = [Clip(trackID: p.videoTracks[0].id, kind: .video, start: 0, duration: 30)]
             p.markers = [Marker(time: 12.4, name: "Jump"), Marker(time: 20, name: "", tint: .green), Marker(time: 25, name: "Big drop")]
@@ -1046,8 +1473,9 @@ enum SelfTest {
             log("MARKER MENTIONS \(good ? "OK" : "FAIL") labels=\(labels) found=\(found) span=\(spanOK) (\(timed)) title=\(titleOK) at \(titleAt) fileWins=\(fileWins)")
             ok = ok && good
         }
+        testMarkerMentions()
         // Local titles on an edit: at the end (default words), and their own words at the start.
-        do {
+        func testLocalTitle() {
             var p = Project()
             p.clips = [Clip(trackID: p.videoTracks[0].id, kind: .video, start: 0, duration: 10)]
             func titled(_ request: String) -> Clip? {
@@ -1070,8 +1498,9 @@ enum SelfTest {
             log("LOCAL TITLE \(good ? "OK" : "FAIL") end=\(endOK) start=\(startOK) newCut=\(newCut) quotes=\(quotes)")
             ok = ok && good
         }
+        testLocalTitle()
         // Local captions: "add captions" captions everyone talking (not a title); quoted words are still a title.
-        do {
+        func testLocalCaptions() {
             var p = Project()
             let file = MediaAsset(path: "/tmp/Talk.mov", name: "Talk.mov", kind: .video, duration: 5, width: 1920, height: 1080, fps: 30, hasAudio: true)
             p.assets = [file]
@@ -1100,8 +1529,9 @@ enum SelfTest {
             log("LOCAL CAPTIONS \(good ? "OK" : "FAIL") reads=\(reads) notTitle=\(notTitle) add=\(addOK) remove=\(removeOK)")
             ok = ok && good
         }
+        testLocalCaptions()
         // Magic's captions join the cut's undo step: one Undo takes both back.
-        do {
+        func testCaptionUndo() {
             var p = Project()
             p.assets = project.assets
             let m = EditorModel()
@@ -1119,9 +1549,10 @@ enum SelfTest {
             log("CAPTION UNDO \(good ? "OK" : "FAIL") both=\(both) oneUndo=\(back) redo=\(again)")
             ok = ok && good
         }
+        testCaptionUndo()
         // Local adds clips where asked: the end, the beginning, after the selected clip, before the second clip,
         // or at a time inside a clip (cut in two there); what comes after moves along.
-        do {
+        func testLocalAdd() {
             var p = Project()
             let mk = { (n: String) in MediaAsset(path: "/tmp/\(n).mov", name: "\(n).mov", kind: .video, duration: 8, width: 1920, height: 1080, fps: 30, hasAudio: true) }
             let a = mk("A"), b = mk("B"), c = mk("C"), d = mk("D")
@@ -1160,8 +1591,9 @@ enum SelfTest {
             log("LOCAL ADD \(good ? "OK" : "FAIL") reads=\(reads) counts=\(counts) placed=\(placed) \(results)")
             ok = ok && good
         }
+        testLocalAdd()
         // Several asks in one request: the clip added, then the title at the new end, then captions, as one plan.
-        do {
+        func testLocalCombined() async {
             var p = Project()
             let mk = { (n: String) in MediaAsset(path: "/tmp/\(n).mov", name: "\(n).mov", kind: .video, duration: 8, width: 1920, height: 1080, fps: 30, hasAudio: true) }
             let a = mk("A"), b = mk("Heli")
@@ -1187,8 +1619,9 @@ enum SelfTest {
             log("LOCAL COMBINED \(good ? "OK" : "FAIL") parts=\(parts.count) added=\(added) title=\(titled) captions=\(captioned)")
             ok = ok && good
         }
+        await testLocalCombined()
         // A project's files aren't drawn as missing while they load; a file that's really gone is, once looked for.
-        do {
+        func testOpening() async {
             var p = Project()
             let gone = MediaAsset(path: "/tmp/editroom-no-such-file.mov", name: "Gone.mov", kind: .video, duration: 5, width: 1920, height: 1080, fps: 30, hasAudio: true)
             p.assets = [gone]
@@ -1202,9 +1635,10 @@ enum SelfTest {
             log("OPENING \(good ? "OK" : "FAIL") notRedWhileOpening=\(whileOpening) redWhenMissing=\(thenMissing)")
             ok = ok && good
         }
+        await testOpening()
         // Ripple Trim (Q/W): the clip under the playhead loses its head or tail, the gap closes on every track,
         // and with a clip selected only its tracks move.
-        do {
+        func testRippleTrim() {
             func setup() -> (EditorModel, UUID, UUID, UUID) {
                 var p = Project()
                 let v1 = p.videoTracks[0].id, a1 = p.audioTracks[0].id
@@ -1246,9 +1680,10 @@ enum SelfTest {
             log("RIPPLE TRIM \(good ? "OK" : "FAIL") q=\(q) [\(qShape)] w=\(w) selected=\(sel) undo=\(undone)")
             ok = ok && good
         }
+        testRippleTrim()
         // Zoom for agents: set_transform's zoom (in at 1s over 1.5s, framing the right side), reported by get_project,
         // an out that ends with the clip, and off keeping the scale.
-        do {
+        func testZoomTool() async {
             var p = Project()
             let clip = Clip(trackID: p.videoTracks[0].id, kind: .solid, start: 0, duration: 6)
             p.clips = [clip]
@@ -1275,9 +1710,10 @@ enum SelfTest {
             log("ZOOM TOOL \(good ? "OK" : "FAIL") in=\(inOK) shown=\(shown) out=\(outOK) off=\(offOK) refusesBad=\(bad) \(e1 ?? "")")
             ok = ok && good
         }
+        await testZoomTool()
         // Local's zooms: "@selected add zoom animation" zooms the selected shot (and adds no clip); "zoom in and out"
         // at the playhead; "2x" sets how far; "remove the zoom" takes it off and keeps the scale.
-        do {
+        func testLocalZoom() {
             var p = Project()
             let a = Clip(trackID: p.videoTracks[0].id, kind: .solid, start: 0, duration: 4)
             let b = Clip(trackID: p.videoTracks[0].id, kind: .solid, start: 4, duration: 4)
@@ -1300,9 +1736,10 @@ enum SelfTest {
             log("LOCAL ZOOM \(good ? "OK" : "FAIL") asks=\(asked) selected=\(selOK) inOutAtPlayhead=\(inOutOK) off=\(offOK)")
             ok = ok && good
         }
+        testLocalZoom()
         // Shown after importing by hand: files picked and scrolled to; a folder's tile picked and scrolled to; an agent's
         // import leaves the panel alone.
-        do {
+        func testImportShown() async {
             let fm = FileManager.default
             let dir = outDir.appendingPathComponent("reveal-test/Clips")
             try? fm.removeItem(at: dir.deletingLastPathComponent())
@@ -1341,9 +1778,10 @@ enum SelfTest {
             ok = ok && good
             try? fm.removeItem(at: dir.deletingLastPathComponent())
         }
+        await testImportShown()
         // Upscaler (export): the same way up and the same colours as a plain resize, a sharper edge, and how long 1080p to
         // 4K takes on this Mac.
-        do {
+        func testUpscale() {
             let up = Upscaler.shared
             if !up.available {
                 log("UPSCALE SKIP MetalFX's upscaler isn't available on this Mac")
@@ -1388,9 +1826,10 @@ enum SelfTest {
                 ok = ok && good
             }
         }
+        testUpscale()
         // Files promised by another app (Photos): held for an unsaved project, moved beside it on the first save (and the
         // clip follows), and held copies no project uses cleared away. Uses a throwaway holding folder, never the real one.
-        do {
+        func testPromisedFiles() async {
             let fm = FileManager.default
             let held = outDir.appendingPathComponent("held-test/From Photos", isDirectory: true)
             let projectDir = outDir.appendingPathComponent("held-test/Project", isDirectory: true)
@@ -1424,9 +1863,10 @@ enum SelfTest {
             ok = ok && good
             try? fm.removeItem(at: held.deletingLastPathComponent())
         }
+        await testPromisedFiles()
         // Replaced in another format: clip.mp4 deleted, clip.mov saved beside it. The same item takes the new file, and its
         // clip on the timeline stays; with two candidates (clip.mov and clip.mkv), nothing is guessed.
-        do {
+        func testReplacedFile() async {
             let fm = FileManager.default
             let dir = outDir.appendingPathComponent("replace-test", isDirectory: true)
             try? fm.removeItem(at: dir)
@@ -1464,9 +1904,10 @@ enum SelfTest {
             ok = ok && good
             try? fm.removeItem(at: dir)
         }
+        await testReplacedFile()
         // Reload from Disk after the file is replaced by a rotated version (same name): the item becomes portrait and the
         // picture is drawn turned (black at the sides of a wide frame), not the old landscape picture.
-        do {
+        func testReloadRotated() async {
             let fm = FileManager.default
             let dir = outDir.appendingPathComponent("rotate-test", isDirectory: true)
             try? fm.removeItem(at: dir)
@@ -1507,10 +1948,11 @@ enum SelfTest {
             }
             try? fm.removeItem(at: dir)
         }
+        await testReloadRotated()
         // Folders: a folder brought in whole is mirrored in Media and followed on disk: files added later come in,
         // a file renamed or the folder moved is followed (same items, nothing to locate), a file taken out stays out
         // (Undo brings it back), one put in the Trash isn't followed there, and Delete Folder takes it all out.
-        do {
+        func testFolders() async {
             let fm = FileManager.default
             let base = outDir.appendingPathComponent("folders-test")
             try? fm.removeItem(at: base)
@@ -1539,6 +1981,7 @@ enum SelfTest {
             guard let added, let street = m.project.assets.first(where: { $0.path.hasSuffix("street.mp4") }) else {
                 log("FOLDERS FAIL import=\(importOK) added=false")
                 ok = false
+                stopRun = true
                 return
             }
             // Renamed in Finder: the same item, with the new name.
@@ -1597,9 +2040,11 @@ enum SelfTest {
             ok = ok && good
             try? fm.removeItem(at: base)
         }
+        await testFolders()
+        if stopRun { return }
         // Zoom on Scale: in, in and out, out; kept on its picture through trims and splits (an in-and-out cut
         // in the middle leaves an in and an out); never past the picture's edge; drawn zoomed where it's framed.
-        do {
+        func testZoom() {
             var z = ZoomMove.starter(.inOut, length: 8)
             let io = z.amount(at: 0) == 0 && z.amount(at: 0.5) > 0 && z.amount(at: 0.5) < 1 && z.amount(at: 4) == 1 && z.amount(at: 7.99) < 0.01
             z.smooth = false
@@ -1645,8 +2090,9 @@ enum SelfTest {
             log("ZOOM \(good ? "OK" : "FAIL") inOut=\(io) linear=\(linear) modes=\(modes) edge=\(edge) split=\(split) toggle=\(on && off) drawn=\(drawn) \(first) \(last)")
             ok = ok && good
         }
+        testZoom()
         // Typed timecodes.
-        do {
+        func testTimecode() {
             let cases: [(String, Double?)] = [("1000", 10), ("1:02:03", 62.1), ("00:00:02:15", 2.5), ("12", 0.4), ("abc", nil)]
             let good = cases.allSatisfy { c in
                 let v = Timecode.parse(c.0, fps: 30)
@@ -1655,9 +2101,10 @@ enum SelfTest {
             log("TIMECODE \(good ? "OK" : "FAIL")")
             ok = ok && good
         }
+        testTimecode()
         // Transition timing: the dissolve borrows the sped-up clip's unused head and ends at the cut;
         // a dip sits across the cut; with no spare media at all, a dissolve uses what there is.
-        do {
+        func testTransitions() {
             var p = Project()
             let v = p.videoTracks[0].id
             let a = Clip(trackID: v, kind: .video, start: 0, duration: 2)
@@ -1676,8 +2123,9 @@ enum SelfTest {
             log("TRANSITIONS \(good ? "OK" : "FAIL") head=\(headOK) plan=\(planOK) dip=\(dipOK) conceal=\(concealOK)")
             ok = ok && good
         }
+        testTransitions()
         // Ducking: A2 (the tone) turned down while A1 has sound; checked by comparing files.
-        do {
+        func testDuck() async {
             var ducked = project
             ducked.audioTracks[1].duckUnder = ducked.audioTracks[0].id
             ducked.audioTracks[1].duckDB = -18
@@ -1687,10 +2135,11 @@ enum SelfTest {
             let spans = AudioLevels.activity(on: project.audioTracks[0].id, project: project, media: media)
             log("DUCK spans=\(spans.map { String(format: "%.2f-%.2f", $0.start, $0.end) })")
         }
+        await testDuck()
         // Loudness (issue #24): exports at -14 LUFS reach it, with true peaks kept under -1 dBTP by the limiter, even when
         // a short loud burst sits over quiet sound (the burst alone would hold plain gain 20 dB short). Measured again
         // from the files, which keep their length.
-        do {
+        func testLoudness() async {
             func check(_ name: String, _ p: Project, _ format: ExportSettings.Format, limited: Bool = false) async -> Bool {
                 var settings = ExportSettings()
                 settings.format = format
@@ -1724,8 +2173,9 @@ enum SelfTest {
                 ok = await check("loud_burst.mp4", p, .mp4, limited: true) && ok
             }
         }
+        await testLoudness()
         // Text and solids land in the first open spot: a free track at the playhead, else the next gap.
-        do {
+        func testPlacement() {
             var p = Project()
             let v1 = p.videoTracks[0].id, v2 = p.videoTracks[1].id
             p.clips = [Clip(trackID: v1, kind: .solid, start: 0, duration: 10)]
@@ -1736,9 +2186,10 @@ enum SelfTest {
             log("PLACEMENT \(good ? "OK" : "FAIL")")
             ok = ok && good
         }
+        testPlacement()
         // Audio scrubbing: the edit's mix is rendered into memory, with sound where the edit has it and
         // silence after the end.
-        do {
+        func testAudioScrub() async {
             let scrubber = AudioScrubber()
             scrubber.prepare(project: project, media: media)
             var waited = 0
@@ -1748,8 +2199,9 @@ enum SelfTest {
             log("AUDIO SCRUB \(good ? "OK" : "FAIL") ready=\(scrubber.ready) after=\(waited * 50)ms peak=\(mid) end=\(late)")
             ok = ok && good
         }
+        await testAudioScrub()
         // Meters: lit while playing, and empty the moment playback stops (no lingering levels or red).
-        do {
+        func testMeters() {
             let meters = MeterState()
             var loud = project
             loud.audioTracks[1].gainDB = 30
@@ -1760,9 +2212,10 @@ enum SelfTest {
             log("METERS \(lit && empty ? "OK" : "FAIL") lit=\(lit) emptyOnStop=\(empty)")
             ok = ok && lit && empty
         }
+        testMeters()
         // Gaps and pasting: a gap closes with linked audio following; all gaps close; paste makes fresh,
         // still-linked copies at the playhead.
-        do {
+        func testGaps() {
             var p = Project()
             let v = p.videoTracks[0].id, a = p.audioTracks[0].id
             let link = UUID()
@@ -1789,9 +2242,10 @@ enum SelfTest {
             log("GAPS+PASTE \(closed && all && pasteOK ? "OK" : "FAIL") gap=\(closed) all=\(all) paste=\(pasteOK)")
             ok = ok && closed && all && pasteOK
         }
+        testGaps()
         // Effects: green screen takes out green (blue when asked), keeps skin; a mask keeps inside (or outside), rounds its
         // corners; a drop shadow falls under the picture; switched off, an effect isn't drawn; older clips still open.
-        do {
+        func testEffects() {
             let ctx = CIContext(options: [.workingColorSpace: NSNull(), .outputColorSpace: NSNull()])
             func pixel(_ img: CIImage, _ x: Int, _ y: Int) -> (r: Double, g: Double, b: Double, a: Double) {
                 var px = [UInt8](repeating: 0, count: 4)
@@ -1864,9 +2318,10 @@ enum SelfTest {
             log("EFFECTS \(effectsOK ? "OK" : "FAIL") key=\(keyOK) mask=\(maskOK) (\(maskDetail)) feather=\(featherOK) (\([pixel(feathered, 48, 50).a, pixel(feathered, 51, 50).a, pixel(feathered, 100, 50).a, pixel(atEdge, 51, 50).a].map { String(format: "%.2f", $0) }.joined(separator: " "))) shadow=\(shadowOK) (under a=\(String(format: "%.2f", under.a))) off=\(offOK) opens=\(opens) hueSatLevels=\(colorOK)")
             ok = ok && effectsOK
         }
+        testEffects()
         // Speed on several clips of a track at once, with Sticky Edges on (Reset in Playback): each grows back to its
         // footage's length and the clips after it move along; none ends up over another.
-        do {
+        func testSpeedManySticky() {
             var p = Project()
             let v = p.videoTracks[0].id
             var clips: [Clip] = []
@@ -1916,8 +2371,9 @@ enum SelfTest {
             log("SPEED MIXED \(bad.isEmpty ? "OK" : "FAIL") \(bad.prefix(3).joined(separator: " | "))")
             ok = ok && bad.isEmpty
         }
+        testSpeedManySticky()
         // Transitions on several cuts at once: a dissolve into each of two picked clips that follow another, one undo step.
-        do {
+        func testTransitionsMany() {
             var p = Project()
             let v = p.videoTracks[0].id
             let a = Clip(trackID: v, kind: .solid, start: 0, duration: 2), b = Clip(trackID: v, kind: .solid, start: 2, duration: 2)
@@ -1932,9 +2388,10 @@ enum SelfTest {
             log("TRANSITIONS MANY \(both && undone ? "OK" : "FAIL") both=\(both) undo=\(undone)")
             ok = ok && both && undone
         }
+        testTransitionsMany()
         // A dissolve between clips with no spare footage trims the start of the one coming in (and its sound) and
         // closes the gap after it; a speed change never takes a clip past the end of its file.
-        do {
+        func testTransitionRoom() {
             var p = Project()
             let v = p.videoTracks[0].id, au = p.audioTracks[0].id
             let file = MediaAsset(path: "/tmp/Room.mov", name: "Room.mov", kind: .video, duration: 4, width: 1920, height: 1080, fps: 30, hasAudio: true)
@@ -1970,10 +2427,11 @@ enum SelfTest {
             log("TRANSITION ROOM \(pass ? "OK" : "FAIL") trimmed=\(trimmed) closed=\(closed) full=\(full) undo=\(undone) fits=\(fits) slowed=\(slowed)")
             ok = ok && pass
         }
+        testTransitionRoom()
         // Copy and paste properties: a video's transform, Color, Levels, Mask and fade, and its sound's volume, onto two
         // other videos with their sound (one undo step, speed left as it was); Reset All keeps the effects at their
         // starting values; Remove All Effects takes them off.
-        do {
+        func testProperties() {
             var p = Project()
             let v = p.videoTracks[0].id, au = p.audioTracks[0].id
             func pair(_ at: Double) -> [Clip] {
@@ -2014,9 +2472,10 @@ enum SelfTest {
             log("PROPERTIES \(propsOK ? "OK" : "FAIL") copy=\(canCopy) paste=\(pasted) undo=\(undone) reset=\(reset) remove=\(removed)")
             ok = ok && propsOK
         }
+        testProperties()
         // Effects through the whole pipeline: a picture-in-picture (half size, rounded mask with its shadow) over a red solid:
         // the solid shows round it, and the shadow darkens it just under the picture.
-        do {
+        func testEffectsPip() async {
             let clipURL = mediaDir.appendingPathComponent("a_clip.mp4")
             var p = Project()
             p.settingsLocked = true
@@ -2049,9 +2508,10 @@ enum SelfTest {
                 ok = ok && pipOK
             }
         }
+        await testEffectsPip()
         // Titles: an outline and a shadow draw round and under the letters (wider image, dark pixels past the
         // white ones); projects from before them still open; off is as if there were none.
-        do {
+        func testTitleStyle() {
             let old = try? JSONDecoder().decode(TextStyle.self, from: Data(#"{"string":"Hi","fontName":"","bold":true,"size":110,"color":{"r":1,"g":1,"b":1,"a":1},"x":0.5,"y":0.5}"#.utf8))
             var plain = TextStyle(); plain.string = "Title"
             var styled = plain
@@ -2082,9 +2542,49 @@ enum SelfTest {
             log("TITLE STYLE \(titleOK ? "OK" : "FAIL") wider=\(wider) dark=\(darkOK) (\(dark(a)) \(dark(b)) \(dark(c))) opens=\(opens) kept=\(kept)")
             ok = ok && titleOK
         }
+        testTitleStyle()
+        // Titles: tracking spreads the letters (negative draws them closer), and a shadow falls the way its angle
+        // points (180, the default, straight down); projects from before either still open.
+        func testTitleTracking() {
+            var plain = TextStyle(); plain.string = "Title"
+            var wide = plain; wide.tracking = 20
+            var tight = plain; tight.tracking = -10
+            let size = CGSize(width: 1920, height: 1080)
+            func width(_ s: TextStyle) -> CGFloat { TextRenderer.image(s, renderSize: size)?.extent.width ?? 0 }
+            let w = (width(plain), width(wide), width(tight))
+            let spreads = w.1 > w.0 + 20 && w.2 < w.0 - 20
+            // Which side of the letters the shadow lands: dark pixels' centre across, less the white ones'.
+            let ctx = CIContext()
+            func lean(_ s: TextStyle) -> CGFloat {
+                guard let img = TextRenderer.image(s, renderSize: size), let cg = ctx.createCGImage(img, from: img.extent),
+                      let data = cg.dataProvider?.data as Data? else { return 0 }
+                var dark = (0.0, 0.0), light = (0.0, 0.0)
+                for y in stride(from: 0, to: cg.height, by: 2) { for x in stride(from: 0, to: cg.width, by: 2) {
+                    let p = y * cg.bytesPerRow + x * 4
+                    guard data[p + 3] > 60 else { continue }
+                    let sum = Int(data[p]) + Int(data[p + 1]) + Int(data[p + 2])
+                    if sum < 120 { dark.0 += Double(x); dark.1 += 1 } else if sum > 600 { light.0 += Double(x); light.1 += 1 }
+                } }
+                guard dark.1 > 0, light.1 > 0 else { return 0 }
+                return CGFloat(dark.0 / dark.1 - light.0 / light.1)
+            }
+            var right = plain; right.shadow = TextShadow(opacity: 1, blur: 0, distance: 30, angle: 90)
+            var left = right; left.shadow?.angle = 270
+            let falls = lean(right) > 5 && lean(left) < -5
+            let r = TextShadow(distance: 10, angle: 90).offset(scale: 2), d = TextShadow(distance: 10).offset(scale: 2)
+            let offsets = abs(r.width - 20) < 0.001 && abs(r.height) < 0.001 && d == CGSize(width: 0, height: -20)
+            let old = try? JSONDecoder().decode(TextStyle.self, from: Data(#"{"string":"Hi","fontName":"","bold":true,"size":110,"color":{"r":1,"g":1,"b":1,"a":1},"x":0.5,"y":0.5,"shadow":{"on":true,"color":{"r":0,"g":0,"b":0,"a":1},"opacity":0.6,"blur":14,"distance":5}}"#.utf8))
+            let opens = old?.string == "Hi" && old?.tracking == nil && old?.shadow != nil && old?.shadow?.angle == nil
+            wide.shadow = right.shadow
+            let kept = (try? JSONDecoder().decode(TextStyle.self, from: JSONEncoder().encode(wide))) == wide
+            let good = spreads && falls && offsets && opens && kept
+            log("TITLE TRACKING \(good ? "OK" : "FAIL") widths=\(Int(w.0))/\(Int(w.1))/\(Int(w.2)) falls=\(falls) (\(Int(lean(right))) \(Int(lean(left)))) offsets=\(offsets) opens=\(opens) kept=\(kept)")
+            ok = ok && good
+        }
+        testTitleTracking()
         // @folder: a folder in Media, with the folders inside it; two folders of the same name are told apart by
         // their path; Magic and the AI apps are told exactly which files it holds.
-        do {
+        func testMentionFolder() {
             func asset(_ path: String) -> MediaAsset {
                 MediaAsset(path: path, name: URL(fileURLWithPath: path).lastPathComponent, kind: .video, duration: 5,
                            width: 1920, height: 1080, fps: 30, hasAudio: false)
@@ -2141,9 +2641,29 @@ enum SelfTest {
             log("MENTION FOLDER \(folderOK ? "OK" : "FAIL") names=\(namesOK) \(names.sorted()) find=\(findOK) plain=\(plainOK) told=\(toldOK) laidOut=\(laidOut) only=\(onlyOK) local=\(localOK) just=\(justOK) suffix=\(suffixOK)")
             ok = ok && folderOK
         }
+        testMentionFolder()
+        let multiReverse = checkMultiReverse()
+        log("MULTI REVERSE \(multiReverse ? "OK" : "FAIL")")
+        ok = ok && multiReverse
+        // Unequal tab widths, including the original tab whose slot is the empty string.
+        func testTabReorder() {
+            let frames = ["": CGRect(x: 0, y: 0, width: 60, height: 28),
+                          "b": CGRect(x: 62, y: 0, width: 160, height: 28),
+                          "c": CGRect(x: 224, y: 0, width: 80, height: 28)]
+            let short = TabStrip.TabDrag(source: "", dx: 80, frames: frames)
+            let one = TabStrip.TabDrag(source: "", dx: 84, frames: frames)
+            let right = TabStrip.TabDrag(source: "", dx: 500, frames: frames)
+            let left = TabStrip.TabDrag(source: "c", dx: -500, frames: frames)
+            let pass = short?.target == "" && one?.target == "b" && one?.offsets["c"] == nil
+                && right?.target == "c" && right?.offsets == ["": 244, "b": -62, "c": -62]
+                && left?.target == "" && left?.offsets == ["": 82, "b": 82, "c": -224]
+            log("TAB REORDER \(pass ? "OK" : "FAIL")")
+            ok = ok && pass
+        }
+        testTabReorder()
         // Pasting into another project (another tab): the media comes too, once, linked to the same file; media it
         // already has (the same file) is used, not added again; clips keep their tracks by place (V3 stays V3, made there if need be).
-        do {
+        func testPasteAcross() {
             var src = Project()
             let v3 = src.addTrack(.video)
             let asset = MediaAsset(path: "/tmp/editroom-selftest/shared.mov", name: "shared.mov", kind: .video, duration: 10,
@@ -2179,9 +2699,10 @@ enum SelfTest {
             log("PASTE ACROSS \(pasteOK ? "OK" : "FAIL") added=\(added) tracks=\(onV3) linked=\(linked) reused=\(reused) same=\(same)")
             ok = ok && pasteOK
         }
+        testPasteAcross()
         // Brightness of each range: a project from before has none (and still opens), lifting the shadows brightens
         // the darks more than the brights, pulling the highlights down darkens the brights more, and it's kept.
-        do {
+        func testGradeLevels() {
             let old = try? JSONDecoder().decode(ColorGrade.self, from: Data(#"{"exposure":0.5,"lookIntensity":1}"#.utf8))
             let opens = old?.exposure == 0.5 && old?.shadowsLevel == 0 && old?.highlightsLevel == 0
             func grey(_ g: ColorGrade, _ v: Int) -> Float {
@@ -2204,10 +2725,11 @@ enum SelfTest {
             log("GRADE LEVELS \(opens && lifted && pulled && kept && offOK ? "OK" : "FAIL") opens=\(opens) lifted=\(lifted) pulled=\(pulled) kept=\(kept) off=\(offOK)")
             ok = ok && opens && lifted && pulled && kept && offOK
         }
+        testGradeLevels()
         // HDR (HLG) project: an HLG clip keeps its highlights (normal white 0.75, a highlight 0.95), an SDR solid and an
         // SDR clip's white land at standard white (0.75, not boosted), and the export is 10-bit HEVC tagged HLG. The same
         // project as SDR still exports Rec.709.
-        do {
+        func testHdr() async {
             let hlgURL = outDir.appendingPathComponent("hdr_patches.mov"), sdrURL = outDir.appendingPathComponent("sdr_white.mov")
             let madeHLG = await makeTestClip(hlgURL, hlg: true) { x in x < 320 ? 0.75 : 0.95 }
             let madeSDR = await makeTestClip(sdrURL, hlg: false) { _ in 1.0 }
@@ -2243,6 +2765,7 @@ enum SelfTest {
                 ok = false
             }
         }
+        await testHdr()
         // Speech language: one this Mac can't hear is said (by name), not guessed at in English; one it can is used;
         // Automatic is the Mac's. The setting is put back as it was.
         if Transcripts.available {
@@ -2263,7 +2786,7 @@ enum SelfTest {
         }
         // Overwriting into the middle of a clip with its sound: both halves keep their sound linked. Over the
         // picture only, the right half of the picture stands alone.
-        do {
+        func testOverwriteLinks() {
             var p = Project()
             let v = p.videoTracks[0].id, a = p.audioTracks[0].id
             let link = UUID(), newLink = UUID()
@@ -2287,6 +2810,7 @@ enum SelfTest {
             log("OVERWRITE LINKS \(leftsLinked && rightsLinked && alone ? "OK" : "FAIL") left=\(leftsLinked) right=\(rightsLinked) pictureOnly=\(alone)")
             ok = ok && leftsLinked && rightsLinked && alone
         }
+        testOverwriteLinks()
         // Freeze frame: the clip splits at the playhead, a 2s hold goes in and the rest moves along;
         // exported frames across the hold are identical.
         if let video = project.assets.first(where: { $0.kind == .video && $0.duration >= 6 }) {
@@ -2368,7 +2892,7 @@ enum SelfTest {
             ok = ok && good
         }
         // In/out: exporting just the range gives a file the range's length, and markers survive saving.
-        do {
+        func testRange() async {
             var p = project
             p.inPoint = 1
             p.outPoint = 2.5
@@ -2390,8 +2914,9 @@ enum SelfTest {
             log("RANGE \(good ? "OK" : "FAIL") length=\(length) kept=\(kept) opensOld=\(opensOld) snaps=\(snaps)")
             ok = ok && good
         }
+        await testRange()
         // Sticky trims: a left edge counts as attached at time zero or against a clip, not in the open.
-        do {
+        func testStickyEdge() {
             var p = Project()
             p.videoTracks = [Track(kind: .video)]
             let v = p.videoTracks[0].id
@@ -2403,8 +2928,9 @@ enum SelfTest {
             log("STICKY EDGE \(good ? "OK" : "FAIL")")
             ok = ok && good
         }
+        testStickyEdge()
         // Film print: the app's Look gives the same colours as the mock it was approved from.
-        do {
+        func testFilmPrint() {
             let cases: [((Double, Double, Double), (Double, Double, Double))] = [
                 ((0.80, 0.55, 0.42), (0.8603, 0.6593, 0.5182)),
                 ((0.70, 0.10, 0.12), (0.6969, 0.1364, 0.1386)),
@@ -2421,9 +2947,13 @@ enum SelfTest {
             log("FILM PRINT \(good ? "OK" : "FAIL") worst=\(String(format: "%.4f", worst))")
             ok = ok && good
         }
+        testFilmPrint()
+        let inspectorPaste = checkInspectorPaste()
+        log("INSPECTOR PASTE \(inspectorPaste ? "OK" : "FAIL")")
+        ok = ok && inspectorPaste
         // Copy and paste grade: the whole grade goes onto every selected video or photo (not sound, titles or solids), and
         // one undo puts them all back.
-        do {
+        func testGradePaste() {
             var p = Project()
             let v = p.videoTracks[0].id, au = p.audioTracks[0].id
             var graded = Clip(trackID: v, kind: .image, start: 0, duration: 2)
@@ -2456,8 +2986,9 @@ enum SelfTest {
             log("GRADE PASTE \(good ? "OK" : "FAIL") copy=\(canCopy) paste=\(canPaste) pasted=\(pasted) undo=\(undone)")
             ok = ok && good
         }
+        testGradePaste()
         // Export shapes: a vertical 9:16 export is 1080 × 1920, and moving the crop changes what's kept.
-        do {
+        func testShapes() async {
             var settings = ExportSettings()
             settings.includeAudio = false
             settings.height = 1080
@@ -2483,10 +3014,11 @@ enum SelfTest {
             log("SHAPES \(good ? "OK" : "FAIL") size=\(ls) leftVsRight=\(d)")
             ok = ok && good
         }
+        await testShapes()
         // Auto planner: finds the beat of a 128 BPM track, cuts the test clips on its beats, never
         // reuses a moment, ends on a bar; the choreographed edits build exactly that cut, graded,
         // with a title.
-        do {
+        func testAutoPlan() async {
             let rate = 22050.0, bpm = 128.0, seconds = 40.0
             let format = AVAudioFormat(standardFormatWithSampleRate: rate, channels: 1)!
             let song = outDir.appendingPathComponent("beat128.caf")
@@ -2575,9 +3107,10 @@ enum SelfTest {
             log("AUTO PLAN \(good ? "OK" : "FAIL") \(detail)")
             ok = ok && good
         }
+        await testAutoPlan()
         // MCP tools: an agent adds two clips, trims, splits, grades, adds a dissolve and deletes with
         // ripple; each call is one undo step; bad input is a clear error, not a crash.
-        do {
+        func testMcpTools() async {
             let m = EditorModel()
             var p = Project()
             p.assets = project.assets.filter { $0.kind == .video }
@@ -2619,9 +3152,444 @@ enum SelfTest {
             log("MCP TOOLS \(good ? "OK" : "FAIL") \(detail)")
             ok = ok && good
         }
+        await testMcpTools()
+        // remove_range: a stretch taken out of every track at once (video, its sound and a title above),
+        // everything after moving up together; one undo step.
+        func testMcpRemoveRange() async {
+            let m = EditorModel()
+            var p = Project()
+            p.assets = project.assets.filter { $0.kind == .video }
+            m.load(p, url: nil)
+            var good = false
+            var detail = "no video with sound of 4s or more"
+            if let asset = p.assets.first(where: { $0.hasAudio && $0.duration >= 4 }) {
+                _ = try? await MCPTools.call("add_clip", ["asset_id": asset.id.uuidString, "duration": 4.0], model: m, client: nil)
+                _ = try? await MCPTools.call("add_title", ["text": "Hi", "start": 0.0, "duration": 4.0], model: m, client: nil)
+                let before = m.project
+                var refused = false
+                do { _ = try await MCPTools.call("remove_range", ["start": 2.0, "end": 1.0], model: m, client: nil) } catch { refused = true }
+                _ = try? await MCPTools.call("remove_range", ["start": 1.0, "end": 2.0], model: m, client: nil)
+                let q = m.project
+                let tracks = Set(q.clips.map(\.trackID))
+                let ends = tracks.map { t in q.clips.filter { $0.trackID == t }.map(\.end).max() ?? 0 }
+                let lengths = tracks.map { t in q.clips.filter { $0.trackID == t }.reduce(0) { $0 + $1.duration } }
+                let shapeOK = tracks.count == 3 && ends.allSatisfy { abs($0 - 3) < 0.02 } && lengths.allSatisfy { abs($0 - 3) < 0.02 }
+                m.undo()
+                let undoOK = m.project == before
+                good = shapeOK && undoOK && refused
+                detail = "tracks=\(tracks.count) ends=\(ends.sorted()) lengths=\(lengths.sorted()) undo=\(undoOK) refusedBackwards=\(refused)"
+            }
+            log("MCP REMOVE RANGE \(good ? "OK" : "FAIL") \(detail)")
+            ok = ok && good
+        }
+        await testMcpRemoveRange()
+        // An export whose reader gets stuck or fails partway carries on with a new one: the same frames at the same
+        // times, looking the same, with the same sound. One that never gives a frame again fails, and leaves no file.
+        func testExportResume() async {
+            func frames(_ url: URL) async -> (times: [Double], looks: [[Int]], sound: Double) {
+                let asset = AVURLAsset(url: url)
+                guard let track = try? await asset.loadTracks(withMediaType: .video).first, let reader = try? AVAssetReader(asset: asset) else { return ([], [], 0) }
+                let sound = (try? await asset.loadTracks(withMediaType: .audio).first?.load(.timeRange).duration.seconds) ?? 0
+                let out = AVAssetReaderTrackOutput(track: track, outputSettings: [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange])
+                reader.add(out)
+                reader.startReading()
+                var times: [Double] = [], looks: [[Int]] = []
+                while let b = out.copyNextSampleBuffer() {
+                    guard let px = CMSampleBufferGetImageBuffer(b) else { continue }
+                    CVPixelBufferLockBaseAddress(px, .readOnly)
+                    let w = CVPixelBufferGetWidthOfPlane(px, 0), h = CVPixelBufferGetHeightOfPlane(px, 0), row = CVPixelBufferGetBytesPerRowOfPlane(px, 0)
+                    let y = CVPixelBufferGetBaseAddressOfPlane(px, 0)!.assumingMemoryBound(to: UInt8.self)
+                    looks.append((0..<144).map { k in Int(y[(k / 16 * 2 + 1) * h / 18 * row + (k % 16 * 2 + 1) * w / 32]) })
+                    CVPixelBufferUnlockBaseAddress(px, .readOnly)
+                    times.append(CMSampleBufferGetPresentationTimeStamp(b).seconds)
+                }
+                return (times, looks, sound)
+            }
+            func run(_ name: String, _ trouble: [Int: ExportFrames.Trouble]) async -> (ok: Bool, url: URL) {
+                ExportFrames.simulated = trouble
+                defer { ExportFrames.simulated = [:] }
+                let url = outDir.appendingPathComponent(name), e = Exporter()
+                e.start(project: project, media: media, settings: ExportSettings(), url: url)
+                while e.state == .running { try? await Task.sleep(nanoseconds: 50_000_000) }
+                return (e.state == .done(url), url)
+            }
+            let plain = await run("resume_plain.mp4", [:])
+            let hurt = await run("resume_hurt.mp4", [0: .stuck, 37: .stuck, 61: .failed, 90: .stuck])
+            let a = await frames(plain.url), b = await frames(hurt.url)
+            let timesOK = !a.times.isEmpty && a.times.count == b.times.count && zip(a.times, b.times).allSatisfy { abs($0 - $1) < 1e-4 }
+            let apart = zip(a.looks, b.looks).map { p, q in Double(zip(p, q).reduce(0) { $0 + abs($1.0 - $1.1) }) / Double(max(1, p.count)) }.max() ?? 999
+            let soundOK = a.sound > 0 && abs(a.sound - b.sound) < 0.001
+            let dead = await run("resume_dead.mp4", [20: .dead])
+            let gone = !dead.ok && !FileManager.default.fileExists(atPath: dead.url.path)
+            let good = plain.ok && hurt.ok && timesOK && soundOK && apart < 4 && gone
+            log("EXPORT RESUME \(good ? "OK" : "FAIL") exported=\(plain.ok),\(hurt.ok) frames=\(a.times.count),\(b.times.count) times=\(timesOK) apart=\(String(format: "%.2f", apart)) sound=\(soundOK) givesUp=\(gone)")
+            ok = ok && good
+        }
+        await testExportResume()
+        // Playback's sound survives loops over silent stretches and readers that give up partway.
+        let playbackSound = await checkPlaybackSound(outDir)
+        log("PLAYBACK SOUND \(playbackSound.ok ? "OK" : "FAIL") \(playbackSound.detail)")
+        ok = ok && playbackSound.ok
+        // Ripples across every track: a gap put in, a clip made longer and shorter at either end, and Ripple
+        // Delete, with music running underneath, a J-cut and a locked track.
+        func testRippleAllTracks() {
+            var p = Project()
+            p.fps = 25
+            p.assets = []
+            while p.videoTracks.count < 2 { p.videoTracks.append(Track(kind: .video)) }
+            while p.audioTracks.count < 2 { p.audioTracks.append(Track(kind: .audio)) }
+            let v1 = p.videoTracks[0].id, v2 = p.videoTracks[1].id, a1 = p.audioTracks[0].id, a2 = p.audioTracks[1].id
+            func clip(_ t: UUID, _ kind: ClipKind, _ s: Double, _ e: Double, _ link: UUID? = nil) -> Clip {
+                var c = Clip(trackID: t, kind: kind, start: s, duration: e - s); c.linkID = link; return c
+            }
+            // Two scenes cut at 4s, the second's sound starting at 3s; a title in it; music throughout.
+            let one = UUID(), two = UUID()
+            let a = clip(v1, .solid, 0, 4, one), aSound = clip(a1, .audio, 0, 3, one)
+            let b = clip(v1, .solid, 4, 8, two), bSound = clip(a1, .audio, 3, 8, two)
+            let title = clip(v2, .text, 5, 6), music = clip(a2, .audio, 0, 10)
+            p.clips = [a, aSound, b, bSound, title, music]
+            func at(_ q: Project, _ c: Clip) -> [Double] { q.clip(c.id).map { [($0.start * 100).rounded() / 100, ($0.end * 100).rounded() / 100] } ?? [] }
+            func clean(_ q: Project) -> Bool {
+                q.clips.allSatisfy { x in x.duration > 0 && !q.clips.contains { $0.id != x.id && $0.trackID == x.trackID && $0.start < x.end - 1e-6 && $0.end > x.start + 1e-6 } }
+            }
+            var fails: [String] = []
+            func check(_ name: String, _ q: Project, _ good: Bool) {
+                if !good || !clean(q) { fails.append("\(name) \(q.clips.sorted { $0.start < $1.start }.map { "\($0.kind.rawValue) \($0.start)-\($0.end)" })") }
+            }
+            let every = Set([v1, v2, a1, a2])
+            var q = p
+            q.insertGap(at: 2, duration: 1.5, tracks: every)
+            check("gap", q, at(q, a) == [0, 2] && at(q, b) == [5.5, 9.5] && at(q, title) == [6.5, 7.5] && at(q, music) == [0, 2]
+                && q.clips.filter { $0.trackID == a2 }.map(\.end).max() == 11.5)
+            q.rippleRemove(from: 2, to: 3.5, tracks: every)
+            check("gap undone", q, at(q, b) == [4, 8] && at(q, title) == [5, 6] && at(q, bSound) == [3, 8])
+            q = p
+            q.rippleTrim(a, ids: [a.id, aSound.id], start: 0, end: 6)
+            check("longer", q, at(q, a) == [0, 6] && at(q, aSound) == [0, 5] && at(q, b) == [6, 10] && at(q, bSound) == [5, 10]
+                && at(q, title) == [7, 8] && at(q, music) == [0, 10])
+            q = p
+            q.rippleTrim(b, ids: [b.id, bSound.id], start: 4, end: 7)
+            check("shorter", q, at(q, b) == [4, 7] && at(q, bSound) == [3, 7] && at(q, title) == [5, 6])
+            q = p
+            q.rippleTrim(title, ids: [title.id], start: 5.4, end: 6)
+            check("later start", q, at(q, title) == [5, 5.6])
+            q = p
+            q.rippleTrim(b, ids: [b.id, bSound.id], start: 3, end: 8)
+            check("earlier start", q, at(q, b) == [4, 9] && at(q, bSound) == [3, 9] && at(q, title) == [6, 7] && at(q, a) == [0, 4])
+            // Ripple Delete: a shot, with later titles and a sound effect following it and the music left whole.
+            let c3 = UUID(), c = clip(v1, .solid, 8, 12, c3), cSound = clip(a1, .audio, 8, 12, c3), late = clip(v2, .text, 9, 10)
+            let sfx = p.audioTracks.count > 2 ? p.audioTracks[2].id : UUID()
+            if p.audioTracks.count < 3 { var t = Track(kind: .audio); t.id = sfx; p.audioTracks.append(t) }
+            let ding = clip(sfx, .audio, 9, 9.5)
+            var d = p
+            d.clips = [a, clip(a1, .audio, 0, 4, one), b, clip(a1, .audio, 4, 8, two), music, c, cSound, late, ding]
+            q = d
+            q.rippleDelete(ids: q.linked([b.id]))
+            check("delete shot", q, at(q, c) == [4, 8] && at(q, cSound) == [4, 8] && at(q, late) == [5, 6] && at(q, ding) == [5, 5.5]
+                && at(q, music) == [0, 10] && at(q, a) == [0, 4])
+            // A title over a shot: only the titles close up.
+            q = d
+            q.clips.append(title)
+            q.rippleDelete(ids: [title.id])
+            check("delete title", q, at(q, late) == [8, 9] && at(q, c) == [8, 12] && at(q, ding) == [9, 9.5] && at(q, b) == [4, 8])
+            // A shot with a title on it: the titles stay.
+            q = d
+            q.clips.append(title)
+            q.rippleDelete(ids: q.linked([b.id]))
+            check("delete titled shot", q, at(q, title) == [5, 6] && at(q, late) == [9, 10] && at(q, c) == [4, 8] && at(q, ding) == [5, 5.5])
+            // Both picked: they go, and everything follows the shot.
+            q = d
+            q.clips.append(title)
+            q.rippleDelete(ids: q.linked([b.id, title.id]))
+            check("delete both", q, at(q, late) == [5, 6] && at(q, c) == [4, 8])
+            // Two shots apart.
+            q = d
+            q.rippleDelete(ids: q.linked([a.id, c.id]))
+            check("delete two", q, at(q, b) == [0, 4] && at(q, ding) == [5, 5.5])
+            // A video on V2 whose sound is on the music's track doesn't leave it.
+            q = d
+            let pair = UUID(), over = clip(v2, .solid, 13, 14, pair), overSound = clip(a2, .audio, 13, 14, pair)
+            q.clips += [over, overSound]
+            q.rippleDelete(ids: q.linked([b.id]))
+            check("pair stays", q, at(q, over) == [13, 14] && at(q, overSound) == [13, 14] && at(q, c) == [4, 8])
+            q = p
+            q.audioTracks[1].locked = true
+            q.insertGap(at: 2, duration: 1, tracks: every)
+            check("locked", q, at(q, music) == [0, 10] && at(q, b) == [5, 9])
+            log("RIPPLE ALL TRACKS \(fails.isEmpty ? "OK" : "FAIL \(fails.joined(separator: "; "))")")
+            ok = ok && fails.isEmpty
+        }
+        testRippleAllTracks()
+        // Join Clips: a split taken back exactly, zoom, ramp and sound included, and nothing joined that would lose an edit.
+        func testJoinClips() {
+            var p = Project()
+            p.fps = 25
+            let v = p.videoTracks[0].id, s = p.audioTracks[0].id, file = UUID(), link = UUID()
+            var a = Clip(trackID: v, kind: .video, assetID: file, start: 1, duration: 9)
+            a.sourceStart = 2; a.speed = 1.5; a.linkID = link; a.fadeIn = 0.5; a.fadeOut = 1; a.transitionIn = Transition()
+            a.transform = ClipTransform()
+            a.transform?.zoom = ZoomMove(mode: .inOut, from: 1, p1: 1, p2: 3.5, p3: 6, p4: 8)
+            var b = Clip(trackID: s, kind: .audio, assetID: file, start: 1, duration: 9)
+            b.sourceStart = 2; b.speed = 1.5; b.linkID = link; b.gainDB = -3
+            p.clips = [a, b]
+            func close(_ x: Clip?, _ y: Clip) -> Bool {
+                guard let x else { return false }
+                return abs(x.start - y.start) < 1e-6 && abs(x.duration - y.duration) < 1e-6 && abs(x.sourceStart - y.sourceStart) < 1e-6
+                    && x.fadeIn == y.fadeIn && abs(x.fadeOut - y.fadeOut) < 1e-6 && x.transitionIn == y.transitionIn && x.linkID == y.linkID
+                    && abs((x.transform?.zoom?.p2 ?? 0) - (y.transform?.zoom?.p2 ?? 0)) < 1e-6 && abs((x.transform?.zoom?.p4 ?? 0) - (y.transform?.zoom?.p4 ?? 0)) < 1e-6
+            }
+            var fails: [String] = []
+            func check(_ name: String, _ good: Bool) { if !good { fails.append(name) } }
+            var cut = p
+            cut.split(ids: [a.id, b.id], at: 4)
+            cut.split(ids: Set(cut.clips.filter { $0.end > 7 }.map(\.id)), at: 7)
+            check("three pieces", cut.clips.count == 6)
+            var q = cut
+            q.joinClips(Set(q.clips.map(\.id)), near: 0)
+            check("all back", q.clips.count == 2 && close(q.clip(a.id), a) && close(q.clip(b.id), b))
+            q = cut
+            q.joinClips([a.id], near: 4)
+            check("one cut", q.clips.count == 4 && q.clip(a.id)?.end == 7)
+            func refuses(_ name: String, _ change: (inout Project, Int) -> Void) {
+                var q = cut
+                guard let i = q.clips.firstIndex(where: { $0.trackID == v && $0.start == 4 }) else { return check(name, false) }
+                change(&q, i)
+                check(name, !q.canJoin([a.id], near: 4))
+            }
+            refuses("trimmed") { q, i in q.clips[i].sourceStart += 0.5 }
+            refuses("graded") { q, i in var g = ColorGrade(); g.exposure = 1; q.clips[i].grade = g }
+            refuses("moved") { q, i in q.clips[i].start += 1 }
+            refuses("transition") { q, i in q.clips[i].transitionIn = Transition() }
+            refuses("speed") { q, i in q.clips[i].speed = 2 }
+            refuses("unlinked") { q, i in q.clips[i].linkID = nil }
+            refuses("sound changed") { q, i in
+                let l = q.clips[i].linkID
+                if let j = q.clips.firstIndex(where: { $0.linkID == l && $0.kind == .audio }) { q.clips[j].gainDB = 0 }
+            }
+            refuses("locked") { q, _ in q.audioTracks[0].locked = true }
+            log("JOIN CLIPS \(fails.isEmpty ? "OK" : "FAIL \(fails.joined(separator: ", "))")")
+            ok = ok && fails.isEmpty
+        }
+        testJoinClips()
+        // Edited while playing, then paused before the edit has taken over (it could quit Editroom); and sound that's
+        // stopped while the picture plays starts again.
+        func testEditThenPause() async {
+            let engine = PlaybackEngine()
+            defer { engine.unload() }
+            var p = project
+            for i in p.audioTracks.indices { p.audioTracks[i].gainDB = -60 }
+            guard let i = p.clips.firstIndex(where: { $0.kind == .video }) else { return }
+            func run(_ seconds: Double) async {
+                let end = CACurrentMediaTime() + seconds
+                while CACurrentMediaTime() < end {
+                    engine.serviceLoop()
+                    _ = engine.pullFrame()
+                    try? await Task.sleep(for: .milliseconds(16))
+                }
+            }
+            engine.rebuild(project: p, media: media, at: 0)
+            await run(0.5)
+            var paused = 0
+            for n in 0..<8 {
+                engine.play(from: 0)
+                await run(0.4)
+                p.clips[i].duration += n % 2 == 0 ? -0.2 : 0.2
+                engine.rebuild(project: p, media: media, at: engine.currentTime)
+                try? await Task.sleep(for: .milliseconds(n * 10))
+                engine.pause()
+                if !engine.isPlaying, !engine.isEmpty { paused += 1 }
+                await run(0.2)
+            }
+            engine.play(from: 0)
+            await run(0.6)
+            engine.audio.stop()
+            await run(1)
+            let sound = !engine.audio.isStopped && engine.isPlaying
+            log("EDIT THEN PAUSE \(paused == 8 && sound ? "OK" : "FAIL") paused=\(paused)/8 soundBack=\(sound) length=\(String(format: "%.1f", p.duration))")
+            ok = ok && paused == 8 && sound
+        }
+        await testEditThenPause()
+        // A clip placed, moved or trimmed over others tells the agent which ones it trimmed, split or removed (their
+        // linked sound too), and says nothing when it lands on empty track.
+        func testMcpOverwrote() async {
+            let m = EditorModel()
+            var p = Project()
+            p.assets = project.assets.filter { $0.kind == .video }
+            m.load(p, url: nil)
+            var checks: [String: Bool] = [:]
+            func call(_ name: String, _ args: [String: Any]) async -> (id: String, hit: [String: Int]) {
+                guard let out = try? await MCPTools.call(name, args, model: m, client: nil) else { return ("", ["error": 1]) }
+                func parse(_ i: Int) -> Any? {
+                    guard out.indices.contains(i) else { return nil }
+                    return (out[i]["text"] as? String).flatMap { try? JSONSerialization.jsonObject(with: Data($0.utf8)) }
+                }
+                let first = parse(0)
+                let added = ((first as? [String: Any])?["added"] as? [[String: Any]]) ?? (first as? [[String: Any]])
+                let hit = (parse(1) as? [String: Any])?["overwrote"] as? [[String: Any]] ?? []
+                return (added?.first?["id"] as? String ?? "", Dictionary(hit.map { ($0["change"] as? String ?? "?", 1) }, uniquingKeysWith: +))
+            }
+            if let asset = p.assets.first(where: { $0.hasAudio && $0.duration >= 3 }) {
+                let a = await call("add_clip", ["asset_id": asset.id.uuidString, "start": 0.0, "duration": 3.0, "track": "V1"])
+                let s = await call("add_solid", ["start": 5.0, "duration": 1.0, "track": "V1"])
+                checks["quiet"] = !a.id.isEmpty && !s.id.isEmpty && a.hit.isEmpty && s.hit.isEmpty
+                let before = m.project
+                checks["split"] = await call("move_clip", ["clip_id": s.id, "start": 1.0]).hit == ["split": 1]
+                m.undo()
+                checks["undo"] = m.project == before
+                checks["trimmed"] = await call("move_clip", ["clip_id": s.id, "start": 2.5]).hit == ["trimmed": 1]
+                m.undo()
+                checks["edge"] = await call("trim_clip", ["clip_id": s.id, "start": 2.0]).hit == ["trimmed": 1]
+                m.undo()
+                // The picture and its linked sound, both covered by a copy put on top.
+                checks["removed"] = await call("duplicate_clip", ["clip_id": a.id, "start": 0.0]).hit == ["removed": 2]
+                m.undo()
+                // Both audio tracks busy: another video's sound goes on a new one and leaves theirs alone.
+                _ = await call("add_clip", ["asset_id": asset.id.uuidString, "start": 0.0, "duration": 3.0, "track": "V2"])
+                let busy = m.project
+                let sounds = busy.clips.filter { $0.kind == .audio }
+                let third = await call("add_clip", ["asset_id": asset.id.uuidString, "start": 0.0, "duration": 2.0, "track": "V2"])
+                let q = m.project
+                checks["new_track"] = busy.audioTracks.count == 2 && sounds.count == 2 && q.audioTracks.count == 3
+                    && third.hit == ["trimmed": 1] && sounds.allSatisfy { q.clip($0.id) == $0 }
+                    && q.clips.filter { $0.trackID == q.audioTracks[2].id }.count == 1
+                m.undo()
+                checks["new_track_undo"] = m.project == busy
+            }
+            let good = checks.count == 8 && checks.values.allSatisfy { $0 }
+            log("MCP OVERWROTE \(good ? "OK" : "FAIL") \(checks.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: " "))")
+            ok = ok && good
+        }
+        await testMcpOverwrote()
+        // Agents start, save and open projects: each in its own tab, never over another file unless asked, with nothing
+        // opened when the path is wrong, and missing media said in the answer rather than asked about in a dialog.
+        func testMcpProjects() async {
+            let ws = Workspace.shared, fm = FileManager.default
+            let dir = outDir.appendingPathComponent("agent-projects")
+            try? fm.removeItem(at: dir)
+            try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            var checks: [String: Bool] = [:]
+            func call(_ name: String, _ args: [String: Any] = [:]) async -> (out: [String: Any], error: String?) {
+                do {
+                    let r = try await MCPTools.call(name, args, model: ws.active, client: nil)
+                    return ((try? JSONSerialization.jsonObject(with: Data((r.first?["text"] as? String ?? "").utf8))) as? [String: Any] ?? [:], nil)
+                } catch { return ([:], (error as? MCPToolError)?.message ?? "\(error)") }
+            }
+            func path(_ name: String) -> String { dir.appendingPathComponent(name).path }
+            /// The answer's path is that file (/tmp and /private/tmp are the same place).
+            func at(_ p: Any?, _ name: String) -> Bool { (p as? String).map { Workspace.sameFile(URL(fileURLWithPath: $0), URL(fileURLWithPath: path(name))) } == true }
+            func clips(in name: String) -> Int? {
+                (try? Data(contentsOf: URL(fileURLWithPath: path(name)))).flatMap { try? JSONDecoder().decode(SavedDocument.self, from: $0) }?.project.clips.count
+            }
+            let before = ws.tabs.count
+            if let video = project.assets.first(where: { $0.kind == .video && $0.duration >= 3 }) {
+                // Wrong paths open nothing.
+                let relative = await call("new_project", ["path": "One.room"]), nowhere = await call("new_project", ["path": path("no/One.room")])
+                let absent = await call("open_project", ["path": path("absent.room")]), media = await call("open_project", ["path": video.path])
+                try? Data("not a project".utf8).write(to: URL(fileURLWithPath: path("broken.room")))
+                let broken = await call("open_project", ["path": path("broken.room")])
+                let unsaved = await call("save_project")
+                checks["refused"] = [relative, nowhere, absent, media, broken, unsaved].allSatisfy { $0.error != nil } && ws.tabs.count == before
+                // New, filled and saved.
+                let one = await call("new_project", ["path": path("One")])
+                let first = ws.active
+                checks["new"] = one.out["name"] as? String == "One" && at(one.out["path"], "One.room") && clips(in: "One.room") == 0
+                _ = await call("import_media", ["paths": [video.path]])
+                if let id = first.project.assets.first?.id.uuidString { _ = await call("add_clip", ["asset_id": id, "duration": 2.0]) }
+                let made = first.project.clips.count
+                let saved = await call("save_project")
+                checks["save"] = made > 0 && saved.error == nil && clips(in: "One.room") == made && !first.isDirty
+                // Another: the first stays open, and can't be saved over, even when asked.
+                let taken = await call("new_project", ["path": path("One.room")])
+                _ = await call("new_project")
+                let second = ws.active
+                checks["new_tab"] = taken.error != nil && second !== first && second.isBlank && ws.tabs.contains { $0 === first }
+                let over = await call("save_project", ["path": path("One.room"), "overwrite": true])
+                checks["open_elsewhere"] = over.error != nil && clips(in: "One.room") == made
+                try? fm.copyItem(atPath: path("One.room"), toPath: path("Old.room"))
+                let kept = await call("save_project", ["path": path("Old.room")])
+                let keptOK = kept.error != nil && clips(in: "Old.room") == made
+                let replaced = await call("save_project", ["path": path("Old.room"), "overwrite": true])
+                checks["overwrite"] = keptOK && replaced.error == nil && clips(in: "Old.room") == 0 && second.title == "Old"
+                // Open already, by another way of writing its path: its tab comes to the front, as it was.
+                try? fm.createSymbolicLink(atPath: path("link.room"), withDestinationPath: path("One.room"))
+                let again = await call("open_project", ["path": path("link.room")])
+                checks["was_open"] = again.out["was_open"] as? Bool == true && ws.active === first && first.project.clips.count == made
+                // Media gone: said in the answer.
+                var lost = first.project
+                for i in lost.assets.indices { lost.assets[i].path = "/nowhere/gone.mp4"; lost.assets[i].bookmark = nil; lost.assets[i].relativePath = nil }
+                try? JSONEncoder().encode(SavedDocument(project: lost)).write(to: URL(fileURLWithPath: path("Lost.room")))
+                let gone = await call("open_project", ["path": path("Lost.room")])
+                checks["missing"] = (gone.out["missing_media"] as? [Any])?.count == 1 && gone.out["clips"] as? Int == made && ws.active !== first
+                let seen = await call("get_project")
+                checks["get_project"] = at(seen.out["path"], "Lost.room")
+            }
+            // As it was: one empty tab.
+            for tab in ws.tabs { tab.dropUnsaved() }
+            while ws.tabs.count > before, let last = ws.tabs.last { ws.close(last) }
+            ws.active.closeProject()
+            checks["tidy"] = ws.tabs.count == before && ws.active.isBlank
+            let good = checks.count == 10 && checks.values.allSatisfy { $0 }
+            log("MCP PROJECTS \(good ? "OK" : "FAIL") \(checks.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: " "))")
+            ok = ok && good
+        }
+        await testMcpProjects()
+        // The person changes tabs while an agent works: its next edit is refused rather than made in the other project,
+        // until it (or the person) goes back, or it looks at the one in front. The same when a project is opened in place.
+        func testMcpTabSwitch() async {
+            let ws = Workspace.shared, before = ws.tabs.count
+            let dir = outDir.appendingPathComponent("agent-tabs")
+            try? FileManager.default.removeItem(at: dir)
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let agent = MCPServer.Client(id: "selftest-a", name: "Agent", lastSeen: Date()), other = MCPServer.Client(id: "selftest-b", name: "Agent", lastSeen: Date())
+            func call(_ name: String, _ args: [String: Any] = [:], as c: MCPServer.Client? = nil) async -> (ok: Bool, text: String) {
+                let r = await MCPHandler.handle(["jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": ["name": name, "arguments": args]], client: c ?? agent)
+                let result = r["result"] as? [String: Any]
+                return (result?["isError"] as? Bool == false, (result?["content"] as? [[String: Any]] ?? []).compactMap { $0["text"] as? String }.joined(separator: "\n"))
+            }
+            func titles(_ m: EditorModel) -> Int { m.project.clips.filter { $0.kind == .text }.count }
+            var checks: [String: Bool] = [:]
+            let file = dir.appendingPathComponent("Wedding.room")
+            let made = await call("new_project", ["path": file.path])
+            let wedding = ws.active
+            let added = await call("add_title", ["text": "One"])
+            checks["works"] = made.ok && added.ok && titles(wedding) == 1
+            // The person opens another tab.
+            ws.newTab()
+            let vacation = ws.active
+            let stray = await call("add_title", ["text": "Two"])
+            checks["refused"] = !stray.ok && stray.text.contains("Wedding") && stray.text.contains(file.lastPathComponent)
+                && vacation !== wedding && titles(vacation) == 0 && titles(wedding) == 1
+            checks["export_status"] = await call("export_status").ok
+            // Asking how an export is going doesn't settle it in the other project, and another agent isn't held up.
+            let still = await call("set_sequence", ["width": 1080, "height": 1920])
+            let second = await call("add_title", ["text": "Three"], as: other)
+            checks["others"] = !still.ok && second.ok && titles(vacation) == 1 && vacation.project.width != 1080
+            // The person goes back: it carries on.
+            ws.select(wedding)
+            let back = await call("add_title", ["text": "Four", "start": 5.0])
+            checks["back"] = back.ok && titles(wedding) == 2
+            // Looking at the one in front says it's another project, and then works there; open_project goes back.
+            ws.select(vacation)
+            let look = await call("get_project"), here = await call("add_title", ["text": "Five", "start": 5.0])
+            checks["look"] = look.ok && look.text.contains("Wedding") && here.ok && titles(vacation) == 2
+            let reopened = await call("open_project", ["path": file.path]), there = await call("add_title", ["text": "Six", "start": 9.0])
+            checks["reopen"] = reopened.ok && there.ok && ws.active === wedding && titles(wedding) == 3
+            // Another project in the same tab.
+            wedding.dropUnsaved()
+            wedding.load(Project(), url: nil)
+            let replaced = await call("add_title", ["text": "Seven"])
+            checks["replaced"] = !replaced.ok && titles(wedding) == 0
+            for tab in ws.tabs { tab.dropUnsaved() }
+            while ws.tabs.count > before, let last = ws.tabs.last { ws.close(last) }
+            ws.active.closeProject()
+            let good = checks.count == 8 && checks.values.allSatisfy { $0 }
+            log("MCP TAB SWITCH \(good ? "OK" : "FAIL") \(checks.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: " "))")
+            ok = ok && good
+        }
+        await testMcpTabSwitch()
         // The newer MCP tools: markers and in/out, reframing, title style, solids, freeze, reverse, detach,
         // duplicate, track switches, search and export; each change one undo step; export refused in Magic.
-        do {
+        func testMcpMore() async {
             let m = EditorModel()
             var p = Project()
             p.assets = project.assets.filter { $0.kind == .video }
@@ -2667,9 +3635,32 @@ enum SelfTest {
                 checks["title"] = title.map { $0.text.string == "Hello" && $0.text.size == 80 && $0.text.color.r == 1 && $0.text.color.g == 0 && $0.text.x == 0.3 && !$0.text.bold } ?? false
                 checks["bad_font"] = badFont != nil
                 if checks["title"] != true, let tt = title { log("MCP MORE title: \(tt.text.string) size \(tt.text.size) colour \(MCPTools.hex(tt.text.color)) x \(tt.text.x) bold \(tt.text.bold)") }
+                // Tracking and the shadow's angle, set and read back.
+                _ = await call("set_title_style", ["clip_id": t, "tracking": -3.0, "shadow_angle": 135.0])
+                let (shown, _) = await call("get_project", [:])
+                let style = ((shown as? [String: Any])?["clips"] as? [[String: Any]])?.first { $0["id"] as? String == t }?["style"] as? [String: Any]
+                let shownShadow = style?["shadow"] as? [String: Any]
+                checks["title_tracking"] = (UUID(uuidString: t).flatMap { m.project.clip($0) }.map {
+                    $0.text.tracking == -3 && $0.text.showsShadow && $0.text.shadow?.angle == 135 } ?? false)
+                    && style?["tracking"] as? Double == -3 && shownShadow?["on"] as? Bool == true && shownShadow?["angle"] as? Double == 135
                 let s = id(await call("add_solid", ["color": "#112233", "start": 5.0, "duration": 1.0]).0)
                 _ = await call("set_solid_color", ["clip_id": s, "color": "#445566"])
                 checks["solid"] = UUID(uuidString: s).flatMap { m.project.clip($0) }.map { $0.kind == .solid && MCPTools.hex($0.color) == "#445566" } ?? false
+                // A title can be as short as one frame; several titles restyle in one call, as one undo step,
+                // and a list with something that isn't a title changes nothing.
+                let t2 = id(await call("add_title", ["text": "Bye", "start": 2.0, "duration": 0.01]).0)
+                func sizeOf(_ title: String) -> Double? { UUID(uuidString: title).flatMap { m.project.clip($0) }?.text.size }
+                checks["short_title"] = UUID(uuidString: t2).flatMap { m.project.clip($0) }.map { abs($0.duration - 1 / m.project.fps) < 0.001 } ?? false
+                let before = (sizeOf(t), sizeOf(t2))
+                let (_, notTitle) = await call("set_title_style", ["clip_ids": [t, a], "size": 60.0])
+                let refusedMixed = notTitle != nil && sizeOf(t) == before.0
+                let (_, batchErr) = await call("set_title_style", ["clip_ids": [t, t2], "size": 60.0, "color": "#00FF00"])
+                let both = batchErr == nil && sizeOf(t) == 60 && sizeOf(t2) == 60
+                m.undo()
+                let undone = sizeOf(t) == before.0 && sizeOf(t2) == before.1
+                m.redo()
+                checks["title_batch"] = refusedMixed && both && undone && sizeOf(t) == 60 && sizeOf(t2) == 60
+                if checks["title_batch"] != true { log("MCP MORE title_batch: mixed=\(refusedMixed) both=\(both) undone=\(undone) error=\(batchErr ?? "-")") }
                 // Captions from the clip's speech, styled; then the track taken away.
                 let (_, capErr) = await call("set_captions", ["clip_ids": [a], "size": 80.0, "highlight": false])
                 checks["captions"] = capErr == nil && m.project.captions?.style.size == 80 && m.project.captions?.style.highlight == false
@@ -2691,6 +3682,13 @@ enum SelfTest {
                 // Track switches.
                 _ = await call("set_track", ["track": "A1", "muted": true, "gain_db": -3.0])
                 checks["track"] = m.project.audioTracks.first.map { $0.muted && $0.gainDB == -3 } ?? false
+                // A track's label: trimmed, listed by get_project, and an empty one clears it, leaving its switches be.
+                _ = await call("set_track", ["track": "A1", "label": " Music "])
+                let (listed, _) = await call("get_project", [:])
+                let a1 = ((listed as? [String: Any])?["tracks"] as? [[String: Any]])?.first { $0["name"] as? String == "A1" }
+                let named = m.project.audioTracks.first?.name == "Music" && a1?["label"] as? String == "Music"
+                _ = await call("set_track", ["track": "A1", "label": ""])
+                checks["track_label"] = named && m.project.audioTracks.first.map { $0.name == nil && $0.muted && $0.gainDB == -3 } ?? false
                 // Search: nothing shows a made-up word; asking for nothing is an error.
                 let (found, _) = await call("search_media", ["shows": "zzqqxx"])
                 let (_, empty) = await call("search_media", [:])
@@ -2713,9 +3711,10 @@ enum SelfTest {
             log("MCP MORE \(good ? "OK" : "FAIL") " + checks.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: " "))
             ok = ok && good
         }
+        await testMcpMore()
         // Magic with an AI: its calls edit a hidden draft and leave the timeline alone; its edits,
         // played back in any order their dependencies allow, make exactly the draft.
-        do {
+        func testMagicDraft() async {
             let m = EditorModel()
             var p = Project()
             p.assets = project.assets.filter { $0.kind == .video }
@@ -2802,9 +3801,10 @@ enum SelfTest {
             log("MAGIC DRAFT \(good ? "OK" : "FAIL") \(detail)")
             ok = ok && good
         }
+        await testMagicDraft()
         // Connect buttons, against a throwaway home folder: Codex's settings keep every other line,
         // and the Claude extension holds a valid manifest and its launcher.
-        do {
+        func testAgentConnect() async {
             let fm = FileManager.default
             let fake = outDir.appendingPathComponent("connect-home", isDirectory: true)
             try? fm.removeItem(at: fake)
@@ -2845,6 +3845,18 @@ enum SelfTest {
                 let offOK = !c.codexConnected && off.contains("[mcp_servers.other]") && off.contains("[features]")
                 let backupOK = fm.fileExists(atPath: fake.appendingPathComponent(".codex/config.toml.before-editroom").path)
 
+                // Antigravity: Editroom's entry in and out, its other servers and settings left alone.
+                let agy = fake.appendingPathComponent(".gemini/config/mcp_config.json")
+                try fm.createDirectory(at: agy.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try Data(#"{"mcpServers":{"other":{"url":"https://x/mcp"}},"keep":1}"#.utf8).write(to: agy)
+                try c.setAntigravity(on: true)
+                let agyOn = (try? JSONSerialization.jsonObject(with: Data(contentsOf: agy))) as? [String: Any]
+                let agyServers = agyOn?["mcpServers"] as? [String: Any]
+                try c.setAntigravity(on: false)
+                let agyOff = ((try? JSONSerialization.jsonObject(with: Data(contentsOf: agy))) as? [String: Any])?["mcpServers"] as? [String: Any]
+                let antigravityOK = agyServers?["editroom"] != nil && agyServers?["other"] != nil && agyOn?["keep"] as? Int == 1
+                    && agyOff?["editroom"] == nil && agyOff?["other"] != nil && !c.antigravityConnected
+
                 let mcpb = try c.makeClaudeExtension()
                 let unzip = Process()
                 unzip.executableURL = URL(fileURLWithPath: "/usr/bin/unzip")
@@ -2860,7 +3872,12 @@ enum SelfTest {
                     && server?["type"] as? String == "binary" && (manifest["tools"] as? [Any])?.count == MCPTools.definitions.count
                     && script.contains("--mcp") && fm.isExecutableFile(atPath: launcher.path)
                     && fm.fileExists(atPath: out.appendingPathComponent("icon.png").path)
-                // The launcher really reaches the server (which answers on this thread, so wait elsewhere).
+                // The launcher really reaches the server (which answers on this thread, so wait elsewhere). With Claude
+                // switched off on this Mac (Settings > Magic) the server rightly says it's disconnected, so Claude is on for
+                // this one check and back as it was after.
+                let claudeWasOff = AgentConnect.shared.claudeAppOff
+                AgentConnect.shared.claudeAppOff = false
+                defer { AgentConnect.shared.claudeAppOff = claudeWasOff }
                 MCPServer.shared.start()
                 try? await Task.sleep(nanoseconds: 300_000_000)
                 let path = launcher.path
@@ -2879,8 +3896,8 @@ enum SelfTest {
                     return String(data: data, encoding: .utf8) ?? ""
                 }.value
                 let launchOK = reply.contains("\"editroom\"")
-                good = codexOK && offOK && backupOK && claudeOK && launchOK
-                detail = "codex=\(codexOK) off=\(offOK) backup=\(backupOK) claude=\(claudeOK) launcher=\(launchOK)"
+                good = codexOK && offOK && backupOK && claudeOK && launchOK && antigravityOK
+                detail = "codex=\(codexOK) off=\(offOK) backup=\(backupOK) claude=\(claudeOK) launcher=\(launchOK) antigravity=\(antigravityOK)"
             } catch {
                 good = false
                 detail = error.localizedDescription
@@ -2888,8 +3905,190 @@ enum SelfTest {
             log("AGENT CONNECT \(good ? "OK" : "FAIL") \(detail)")
             ok = ok && good
         }
+        await testAgentConnect()
+        // The window busy (its thread held longer than the server waits): an agent's hello is still answered
+        // in a few seconds, and a tool call is answered as busy instead of hanging.
+        func testMcpBusy() async {
+            MCPServer.shared.start()
+            try? await Task.sleep(nanoseconds: 300_000_000)
+            var good = false
+            var detail = "not listening"
+            if let endpoint = MCPServer.shared.localEndpoint, let url = URL(string: endpoint + "?draft=selftest-busy") {
+                func post(_ body: String) -> Task<(String, Double), Never> {
+                    Task.detached {
+                        var req = URLRequest(url: url)
+                        req.httpMethod = "POST"
+                        req.httpBody = Data(body.utf8)
+                        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                        req.timeoutInterval = 60
+                        let t0 = Date()
+                        let data = try? await URLSession.shared.data(for: req).0
+                        return (data.flatMap { String(data: $0, encoding: .utf8) } ?? "", Date().timeIntervalSince(t0))
+                    }
+                }
+                let hello = post(#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}"#)
+                let tool = post(#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"get_project","arguments":{}}}"#)
+                Thread.sleep(forTimeInterval: MCPServer.toolWait + 2)
+                let (h, hTime) = await hello.value
+                let (t, tTime) = await tool.value
+                let helloOK = h.contains("\"editroom\"") && hTime < MCPServer.handshakeWait + 2
+                let toolOK = t.contains("busy") && tTime < MCPServer.toolWait + 2
+                good = helloOK && toolOK
+                detail = String(format: "hello=%@ (%.1fs) tool=%@ (%.1fs)", helloOK.description, hTime, toolOK.description, tTime)
+            }
+            log("MCP BUSY \(good ? "OK" : "FAIL") \(detail)")
+            ok = ok && good
+        }
+        await testMcpBusy()
+        // Imported again after its file went missing and was put back: the same item, opened again from the
+        // file now there (also when deleted and put back while open).
+        func testReimportReturned() async {
+            let fm = FileManager.default
+            let dir = outDir.appendingPathComponent("returned-test")
+            try? fm.removeItem(at: dir)
+            try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            let file = dir.appendingPathComponent("shot.mp4")
+            let source = mediaDir.appendingPathComponent("a_clip.mp4")
+            var good = false
+            var detail = "needs a_clip.mp4 in the media folder"
+            if (try? fm.copyItem(at: source, to: file)) != nil {
+                func importAgain(_ m: EditorModel) async -> [MediaAsset] {
+                    await withCheckedContinuation { c in m.importFiles([file], offerMatch: false) { c.resume(returning: $0) } }
+                }
+                // Deleted and put back while open.
+                let m = EditorModel()
+                m.load(Project(), url: nil)
+                let first = await importAgain(m)
+                try? fm.removeItem(at: file)
+                try? fm.copyItem(at: source, to: file)
+                let changed = first.first.map { !m.media.changedOnDisk([$0]).isEmpty } ?? false
+                let again = await importAgain(m)
+                let whileOpenOK = first.count == 1 && again.first?.id == first.first?.id && changed
+                    && again.first.map { m.media.changedOnDisk([$0]).isEmpty && !m.media.isOffline($0) } == true
+                    && m.project.assets.count == 1
+                // Missing when the project opened, then put back.
+                var saved = m.project
+                saved.clips = []
+                try? fm.removeItem(at: file)
+                let m2 = EditorModel()
+                m2.load(saved, url: nil)
+                for _ in 0..<50 where !(m2.project.assets.first.map { m2.media.looksOffline($0) } ?? false) {
+                    try? await Task.sleep(nanoseconds: 100_000_000)
+                }
+                let wasOffline = m2.project.assets.first.map { m2.media.isOffline($0) } ?? false
+                try? fm.copyItem(at: source, to: file)
+                let back = await importAgain(m2)
+                let missingOK = wasOffline && back.first?.id == first.first?.id
+                    && back.first.map { !m2.media.isOffline($0) } == true && m2.project.assets.count == 1
+                good = whileOpenOK && missingOK
+                detail = "whileOpen=\(whileOpenOK) (replacedSeen=\(changed)) missing=\(missingOK) (wasOffline=\(wasOffline))"
+            }
+            try? fm.removeItem(at: dir)
+            log("REIMPORT RETURNED \(good ? "OK" : "FAIL") \(detail)")
+            ok = ok && good
+        }
+        await testReimportReturned()
+        // Blend modes: a light grey over a dark one gives Photoshop's results; a blended clip that fills the frame
+        // still shows what's under it (it isn't skipped as hidden); what's outside a smaller clip is left as it
+        // was; Opacity on Normal mixes halfway; on the bottom track it blends with black; switched off, it's Normal.
+        func testBlend() {
+            var p = Project()
+            p.width = 640; p.height = 360; p.fps = 30
+            var base = Clip(trackID: p.videoTracks[0].id, kind: .solid, start: 0, duration: 1)
+            base.color = RGBA(r: 0.25, g: 0.25, b: 0.25, a: 1)
+            var top = Clip(trackID: p.videoTracks[1].id, kind: .solid, start: 0, duration: 1)
+            top.color = RGBA(r: 0.75, g: 0.75, b: 0.75, a: 1)
+            let media = MediaStore()
+            /// The middle and the left edge of the frame (red), with the top clip set up by `change`.
+            func look(_ change: (inout Clip) -> Void, bottomOnly: Bool = false) -> (mid: Int, edge: Int) {
+                var q = p
+                var t = top
+                change(&t)
+                if bottomOnly { t.trackID = q.videoTracks[0].id }
+                q.clips = bottomOnly ? [t] : [base, t]
+                guard let px = FormatCheck.frame(q, media: media) else { return (-1, -1) }
+                return (px[3].0, px[0].0)
+            }
+            func near(_ a: Int, _ b: Int) -> Bool { abs(a - b) <= 3 }
+            var results: [String: Bool] = [:]
+            var detail: [String] = []
+            for (mode, want) in [(BlendMode.multiply, 48), (.screen, 207), (.overlay, 96), (.hardLight, 159), (.difference, 128), (.darken, 64), (.lighten, 191)] {
+                let got = look { $0.blend = ClipBlend(mode: mode) }.mid
+                results[mode.key] = near(got, want)
+                if !near(got, want) { detail.append("\(mode.key)=\(got)≠\(want)") }
+            }
+            let normal = look { $0.blend = nil }.mid
+            results["normal"] = near(normal, 191)
+            let half = look { $0.blend = ClipBlend(mode: .normal, opacity: 50) }.mid
+            results["opacity"] = near(half, 128)
+            let halfScreen = look { $0.blend = ClipBlend(mode: .screen, opacity: 50) }.mid
+            results["screen_half"] = near(halfScreen, (64 + 207) / 2)
+            let small = look { $0.blend = ClipBlend(mode: .multiply); $0.transform = ClipTransform(scale: 0.5) }
+            results["outside_kept"] = near(small.edge, 64) && near(small.mid, 48)
+            let bottom = look({ $0.blend = ClipBlend(mode: .screen) }, bottomOnly: true).mid
+            results["bottom_on_black"] = near(bottom, 191)
+            let off = look { $0.blend = ClipBlend(on: false, mode: .multiply) }.mid
+            results["off"] = near(off, 191)
+            let good = results.values.allSatisfy { $0 }
+            log("BLEND \(good ? "OK" : "FAIL") " + results.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: " ")
+                + (detail.isEmpty ? "" : " " + detail.joined(separator: " ")) + " normal=\(normal) half=\(half) bottom=\(bottom)")
+            ok = ok && good
+        }
+        testBlend()
+        // Grain: noise over the picture, keeping its overall brightness; a new pattern each frame and the same one for
+        // the same frame; none where the clip isn't showing (outside its mask).
+        func testGrain() async {
+            let m = EditorModel()
+            var p = Project()
+            p.width = 1920; p.height = 1080; p.fps = 30
+            var grey = Clip(trackID: p.videoTracks[0].id, kind: .solid, start: 0, duration: 2)
+            grey.color = RGBA(r: 0.5, g: 0.5, b: 0.5, a: 1)
+            p.clips = [grey]
+            m.load(p, url: nil)
+            /// The red values along the middle row, at full size.
+            func row(_ t: Double) async -> [Double] {
+                guard let built = CompositionBuilder.build(project: m.project, media: m.media, renderSize: CGSize(width: 1920, height: 1080), includeAudio: false)
+                else { return [] }
+                let generator = AVAssetImageGenerator(asset: built.composition)
+                generator.videoComposition = built.videoComposition
+                generator.requestedTimeToleranceBefore = .zero
+                generator.requestedTimeToleranceAfter = .zero
+                guard let cg = try? await generator.image(at: CompositionBuilder.time(t)).image else { return [] }
+                let w = cg.width, h = cg.height
+                var px = [UInt8](repeating: 0, count: w * h * 4)
+                guard let ctx = CGContext(data: &px, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+                                          space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return [] }
+                ctx.draw(cg, in: CGRect(x: 0, y: 0, width: w, height: h))
+                return (0..<w).map { Double(px[(h / 2 * w + $0) * 4]) }
+            }
+            func mean(_ v: [Double]) -> Double { v.isEmpty ? 0 : v.reduce(0, +) / Double(v.count) }
+            func spread(_ v: [Double]) -> Double { let m = mean(v); return v.isEmpty ? 0 : (v.map { ($0 - m) * ($0 - m) }.reduce(0, +) / Double(v.count)).squareRoot() }
+            let plain = await row(0.5)
+            m.mutate { $0.clips[0].grain = FilmGrain(amount: 60) }
+            let a = await row(0.5), again = await row(0.5), b = await row(1.0)
+            m.mutate { $0.clips[0].mask = ClipMask(width: 0.5, height: 1) }
+            let masked = await row(0.5)
+            let outside = masked.prefix(masked.count / 5)
+            // Soft clumps, not single pixels: each pixel is a lot like the one beside it.
+            let ma = mean(a)
+            let pairs = zip(a.dropLast(), a.dropFirst()).map { ($0 - ma) * ($1 - ma) }
+            let clump = a.count > 2 ? mean(pairs) / max(1e-6, spread(a) * spread(a)) : 0
+            // Weaker in deep shadow than in the midtones.
+            m.mutate { $0.clips[0].mask = nil; $0.clips[0].color = RGBA(r: 0.04, g: 0.04, b: 0.04, a: 1) }
+            let dark = await row(0.5)
+            let showsOK = spread(plain) < 1 && spread(a) > 4 && spread(a) < 40 && abs(mean(a) - mean(plain)) < 6
+            let framesOK = !a.isEmpty && a == again && a != b
+            let maskOK = !outside.isEmpty && outside.allSatisfy { $0 < 3 }
+            // Weaker in deep shadow, but still there (film's blacks are never clean).
+            let filmOK = clump > 0.3 && spread(dark) < spread(a) * 0.6 && spread(dark) > 0.5
+            let good = showsOK && framesOK && maskOK && filmOK
+            log(String(format: "GRAIN %@ spread %.1f→%.1f (shadows %.1f) mean %.0f→%.0f clumped %.2f sameFrame=%@ newFrame=%@ clearOutsideMask=%@", good ? "OK" : "FAIL",
+                       spread(plain), spread(a), spread(dark), mean(plain), mean(a), clump, (a == again).description, (a != b).description, maskOK.description))
+            ok = ok && good
+        }
+        await testGrain()
         // Downloading music for an agent: audio is kept (with its source noted), anything else refused.
-        do {
+        func testDownload() async {
             let folder = outDir.appendingPathComponent("download-test", isDirectory: true)
             try? FileManager.default.removeItem(at: folder)
             let song = project.assets.first { $0.kind == .audio }?.url ?? project.assets.first { $0.kind == .video && $0.hasAudio }?.url
@@ -2916,8 +4115,9 @@ enum SelfTest {
             log("DOWNLOAD \(good ? "OK" : "FAIL") \(detail)")
             ok = ok && good
         }
+        await testDownload()
         // Deleting from the Media panel: picked items go (with Delete), and one Undo brings them back.
-        do {
+        func testMediaDelete() {
             let m = EditorModel()
             var p = Project()
             p.assets = project.assets
@@ -2934,9 +4134,10 @@ enum SelfTest {
             log("MEDIA DELETE \(good ? "OK" : "FAIL") gone=\(gone) undo=\(back) redo=\(again)")
             ok = ok && good
         }
+        testMediaDelete()
         // Local Magic on an edit: repeats out, long shots trimmed, cuts on the beat, ends on a bar, no gaps,
         // the song trimmed to fit, and a doubled title out.
-        do {
+        func testShowing() {
             func video(_ name: String) -> MediaAsset {
                 MediaAsset(path: "/tmp/\(name).mov", name: name, kind: .video, duration: 10, width: 1920, height: 1080, fps: 30, hasAudio: false)
             }
@@ -3252,9 +4453,10 @@ enum SelfTest {
             log("LOCAL IMPROVE \(good ? "OK" : "FAIL") \(detail)")
             ok = ok && good
         }
+        testShowing()
         // Shortcuts: key presses find their action; changing one takes it from whatever had it; resetting
         // brings the defaults back. The person's own shortcuts are put back afterwards.
-        do {
+        func testShortcuts() {
             let saved = UserDefaults.standard.data(forKey: "shortcuts")
             defer {
                 if let saved { UserDefaults.standard.set(saved, forKey: "shortcuts") } else { UserDefaults.standard.removeObject(forKey: "shortcuts") }
@@ -3281,14 +4483,16 @@ enum SelfTest {
             let persisted = reloaded.combos(.snapping) == [KeyCombo("p")]
             reloaded.resetAll()
             let resetOK = ShortcutStore().combos(.snapping) == ShortcutAction.snapping.defaults
-            // Menus never get plain Delete (it would delete clips from Settings or a sheet).
-            let menuOK = reloaded.menu(.delete) == nil && reloaded.menu(.save) != nil
+            // Delete shows ⌫ in the Clip menu, and as a plain key it's one the editor hands to a text field, Settings or a
+            // sheet instead of the menu, so it never deletes clips from there.
+            let menuOK = reloaded.menu(.delete) != nil && reloaded.isTypedMenuKey(KeyCombo("delete")) && reloaded.menu(.save) != nil
             let good = findOK && moved && stealOK && persisted && resetOK && menuOK
             log("SHORTCUTS \(good ? "OK" : "FAIL") find=\(findOK) move=\(moved) steal=\(stealOK) saved=\(persisted) reset=\(resetOK) menu=\(menuOK)")
             ok = ok && good
         }
+        testShortcuts()
         // Captions: words land where they're said on the timeline, follow the clip, take fixes, and draw.
-        do {
+        func testCaptions() {
             var p = Project()
             p.width = 1280; p.height = 720; p.fps = 30
             p.assets = [video]
@@ -3367,10 +4571,138 @@ enum SelfTest {
                 && longer.flatMap(\.words).count == 7
             p.setCaptionText(blocks[1], to: "we made it")
             let back = CaptionLayout.blocks(p, transcript: heard).last?.text == "we made it" && kept
-            let good = picksSound && phrases && placed && follows && fixed && drawn && removed && trackGoes && afresh && fewer && back
-            log("CAPTIONS \(good ? "OK" : "FAIL") sound=\(picksSound) phrases=\(phrases) \(texts) placed=\(placed) follows=\(follows) \(moved.map { String(format: "%.3f", $0.start) }) fixed=\(fixed) drawn=\(drawn) removed=\(removed) trackGoes=\(trackGoes) afresh=\(afresh) typing=\(fewer)/\(back)")
+            // Add Captions on what's picked. A recording that's the only clip in the cut, picked: captioned. With someone
+            // on camera too, picking everything means the talking and not the song, and picking the song means the song.
+            // Nothing picked and nobody talking is nothing, and a locked track is left alone.
+            var picks = false
+            do {
+                let song = MediaAsset(path: "/tmp/song.m4a", name: "Song", kind: .audio, duration: 60, width: 0, height: 0, fps: 0, hasAudio: true)
+                var q = Project()
+                q.assets = [video, song]
+                let music = Clip(trackID: q.audioTracks[0].id, kind: .audio, assetID: song.id, start: 0, duration: 8)
+                var tv = Clip(trackID: q.videoTracks[0].id, kind: .video, assetID: video.id, start: 8, duration: 3)
+                var ta = Clip(trackID: q.audioTracks[0].id, kind: .audio, assetID: video.id, start: 8, duration: 3)
+                tv.linkID = UUID()
+                ta.linkID = tv.linkID
+                // What Add Captions captions in this cut with these clips picked.
+                func captioned(_ cut: Project, picking: Set<UUID>) -> Set<UUID> {
+                    let m = EditorModel()
+                    m.load(cut, url: nil)
+                    m.selection = picking
+                    let n = m.addCaptions()
+                    let ids = Set(m.project.clips.filter { $0.captioned == true }.map(\.id))
+                    return n == ids.count && (m.project.captions != nil) == (n > 0) ? ids : [UUID()]
+                }
+                q.clips = [music]
+                let alone = captioned(q, picking: [music.id]) == [music.id]
+                let none = captioned(q, picking: []).isEmpty
+                var held = q
+                held.audioTracks[0].locked = true
+                let locked = captioned(held, picking: [music.id]).isEmpty
+                q.clips = [music, tv, ta]
+                let all = captioned(q, picking: [music.id, tv.id, ta.id]) == [ta.id] && captioned(q, picking: []) == [ta.id]
+                let one = captioned(q, picking: [music.id]) == [music.id]
+                picks = alone && none && locked && all && one
+                if !picks { log("CAPTIONS picks alone=\(alone) none=\(none) locked=\(locked) all=\(all) one=\(one)") }
+            }
+            let good = picksSound && phrases && placed && follows && fixed && drawn && removed && trackGoes && afresh && fewer && back && picks
+            log("CAPTIONS \(good ? "OK" : "FAIL") sound=\(picksSound) phrases=\(phrases) \(texts) placed=\(placed) follows=\(follows) \(moved.map { String(format: "%.3f", $0.start) }) fixed=\(fixed) drawn=\(drawn) removed=\(removed) trackGoes=\(trackGoes) afresh=\(afresh) typing=\(fewer)/\(back) picks=\(picks)")
             ok = ok && good
         }
+        testCaptions()
+        ok = equalizerChecks(project: project, media: media) && ok
+        func testScopes() async {
+            // The scopes put known colours where they belong, in SDR and HDR, and drop everything when hidden.
+            func frame(hdr: Bool, _ colour: (Int) -> [Float]) -> CVPixelBuffer {
+                var made: CVPixelBuffer?
+                CVPixelBufferCreate(nil, 512, 288, hdr ? kCVPixelFormatType_64RGBAHalf : kCVPixelFormatType_32BGRA, nil, &made)
+                let buffer = made!
+                CVPixelBufferLockBaseAddress(buffer, [])
+                for y in 0..<288 {
+                    let row = CVPixelBufferGetBaseAddress(buffer)! + y * CVPixelBufferGetBytesPerRow(buffer)
+                    for x in 0..<512 {
+                        let c = colour(x)
+                        for i in 0..<3 {
+                            if hdr { row.assumingMemoryBound(to: UInt16.self)[x * 4 + i] = c[i].isNaN ? 0x7E00 : c[i] == 0 ? 0 : c[i] == 1 ? 0x3C00 : 0x7C00 }
+                            else { row.assumingMemoryBound(to: UInt8.self)[x * 4 + 2 - i] = UInt8(c[i] * 255) }
+                        }
+                    }
+                }
+                CVPixelBufferUnlockBaseAddress(buffer, [])
+                return buffer
+            }
+            func lit(_ image: CGImage?, _ x: Int, _ y: Int) -> Bool {
+                guard let image, let context = CGContext(data: nil, width: 256, height: 256, bitsPerComponent: 8, bytesPerRow: 256,
+                                                         space: CGColorSpaceCreateDeviceGray(), bitmapInfo: 0) else { return false }
+                context.draw(image, in: CGRect(x: 0, y: 0, width: 256, height: 256))
+                return context.data!.assumingMemoryBound(to: UInt8.self)[y * 256 + x] > 40
+            }
+            var good = true
+            for hdr in [false, true] {
+                // Black on the left, white on the right; then all red; then values out of range.
+                let halves = VideoScopes.read(frame(hdr: hdr) { $0 < 256 ? [0, 0, 0] : [1, 1, 1] })
+                good = good && lit(halves?.waveform, 10, 255) && lit(halves?.waveform, 245, 0) && !lit(halves?.waveform, 10, 0)
+                    && !lit(halves?.waveform, 245, 255) && lit(halves?.vectorscope, 128, 127)
+                let red = VideoScopes.read(frame(hdr: hdr) { _ in [1, 0, 0] })
+                let at = VideoScopes.target(255, 0, 0, hdr: hdr)
+                good = good && lit(red?.parade, 40, 0) && lit(red?.parade, 125, 255) && lit(red?.parade, 210, 255) && !lit(red?.parade, 125, 0)
+                    && lit(red?.vectorscope, Int((at.x * 255).rounded()), Int((at.y * 255).rounded())) && !lit(red?.vectorscope, 128, 127)
+                    && at.y < 0.01 && at.x < 0.45
+            }
+            let odd = VideoScopes.read(frame(hdr: true) { $0 < 256 ? [.nan, .nan, .nan] : [.infinity, 1, 1] })
+            good = good && lit(odd?.waveform, 10, 255) && lit(odd?.waveform, 245, 0)
+            // A quarter, a half and just under one, as half-floats.
+            good = good && [0x3400, 0x3800, 0x3BFF].map { VideoScopes.level(half: $0) } == [63, 127, 254]
+            let scopes = VideoScopes()
+            let picture = frame(hdr: false) { _ in [0.5, 0.5, 0.5] }
+            scopes.update(picture)
+            for _ in 0..<100 where scopes.traces == nil { try? await Task.sleep(nanoseconds: 20_000_000) }
+            let shown = scopes.traces != nil
+            scopes.update(nil)
+            let hidden = scopes.traces == nil
+            // Hidden while a frame is being read: it isn't shown when it's ready.
+            try? await Task.sleep(nanoseconds: 80_000_000)
+            scopes.update(picture)
+            scopes.update(nil)
+            try? await Task.sleep(nanoseconds: 200_000_000)
+            let dropped = scopes.traces == nil
+            var large: CVPixelBuffer?
+            CVPixelBufferCreate(nil, 3840, 2160, kCVPixelFormatType_32BGRA, nil, &large)
+            let from = CACurrentMediaTime()
+            for _ in 0..<20 { _ = VideoScopes.read(large!) }
+            let each = (CACurrentMediaTime() - from) * 1000 / 20
+            good = good && shown && hidden && dropped
+            log("SCOPES \(good ? "OK" : "FAIL") shown=\(shown) hidden=\(hidden) dropped=\(dropped) \(String(format: "%.2f", each)) ms a 4K frame")
+            ok = ok && good
+        }
+        await testScopes()
+        func testLogLook() {
+            // Apple Log with a .cube look made for Log keeps its Log image; anything else is converted as before.
+            let rt = MediaRuntime(asset: AVURLAsset(url: URL(fileURLWithPath: "/dev/null")))
+            rt.sourceColor = .appleLog
+            var clip = Clip(trackID: UUID(), kind: .video, start: 0, duration: 1)
+            let old = try? JSONDecoder().decode(ColorGrade.self, from: Data(#"{"look":"/tmp/x.cube"}"#.utf8))
+            clip.grade = old
+            let before = rt.color(for: clip) == .appleLog
+            clip.grade?.lookIsLog = true
+            let keeps = rt.color(for: clip) == .standard
+            clip.grade?.off = true
+            let offConverts = rt.color(for: clip) == .appleLog
+            clip.grade?.off = false; clip.grade?.look = "Warm film"
+            let builtIn = rt.color(for: clip) == .appleLog
+            let good = before && keeps && offConverts && builtIn
+            log("LOG LOOK \(good ? "OK" : "FAIL") oldProjects=\(before) keeps=\(keeps) gradeOff=\(offConverts) builtIn=\(builtIn)")
+            ok = ok && good
+        }
+        testLogLook()
+        ok = captionStyle() && ok
+        let cutsOK = await checkFractionalCuts(outDir, media: media, audio: video)
+        log("FRACTIONAL CUTS \(cutsOK ? "OK" : "FAIL")")
+        ok = cutsOK && ok
+        let scrubOK = await checkScrubTiming(outDir)
+        log("SCRUB TIMING \(scrubOK ? "OK" : "FAIL")")
+        ok = scrubOK && ok
+        ok = await alphaCheck(outDir) && ok
         log(ok ? "SELFTEST OK" : "SELFTEST FAIL")
     }
 }

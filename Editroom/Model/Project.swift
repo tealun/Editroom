@@ -24,8 +24,16 @@ struct Track: Identifiable, Codable, Hashable {
     /// Audio only: this track is turned down while the named track has sound, such as music under a voice.
     var duckUnder: UUID?
     var duckDB: Double = -12
+    /// What the person calls this track, shown in its header next to V1/A1; nil (or empty) is unnamed.
+    var name: String?
 
     init(kind: TrackKind) { self.kind = kind }
+
+    /// Names the track, without spaces round the name; a blank one leaves it unnamed.
+    mutating func rename(_ newName: String) {
+        let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+        name = trimmed.isEmpty ? nil : trimmed
+    }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -38,6 +46,7 @@ struct Track: Identifiable, Codable, Hashable {
         locked = try c.decodeIfPresent(Bool.self, forKey: .locked) ?? false
         duckUnder = try c.decodeIfPresent(UUID.self, forKey: .duckUnder)
         duckDB = try c.decodeIfPresent(Double.self, forKey: .duckDB) ?? -12
+        name = try c.decodeIfPresent(String.self, forKey: .name)
     }
 }
 
@@ -61,6 +70,9 @@ struct TextStyle: Codable, Hashable {
     var outline: TextOutline?
     /// A soft shadow under the letters; nil until one is set.
     var shadow: TextShadow?
+    /// Space added between letters, as a percentage of the type size (negative draws them closer), on top of the
+    /// font's own kerning; nil is the font's own spacing.
+    var tracking: Double?
 
     var showsOutline: Bool { outline?.on == true && (outline?.width ?? 0) > 0 }
     var showsShadow: Bool { shadow?.on == true }
@@ -73,7 +85,7 @@ struct TextOutline: Codable, Hashable {
     var width: Double = 6
 }
 
-/// A title's drop shadow: straight down by `distance`, softened by `blur`, both in points of a 1080-pixel-tall
+/// A title's drop shadow: `distance` away towards `angle`, softened by `blur`, both in points of a 1080-pixel-tall
 /// frame; `opacity` 0-1.
 struct TextShadow: Codable, Hashable {
     var on = true
@@ -81,6 +93,16 @@ struct TextShadow: Codable, Hashable {
     var opacity: Double = 0.6
     var blur: Double = 14
     var distance: Double = 5
+    /// Which way the shadow falls, in degrees clockwise from straight up: 90 is right, 180 (and nil) straight down.
+    var angle: Double?
+
+    /// The shadow's offset at `scale` points per point, in y-up coordinates (Core Graphics and Core Image).
+    func offset(scale: CGFloat) -> CGSize {
+        // Straight down exactly, as before angles, rather than what sin and cos give for 180°.
+        guard let angle else { return CGSize(width: 0, height: -CGFloat(distance) * scale) }
+        let a = angle * .pi / 180
+        return CGSize(width: CGFloat(sin(a) * distance) * scale, height: CGFloat(cos(a) * distance) * scale)
+    }
 }
 
 enum FadeCurve: String, Codable, CaseIterable {
@@ -182,8 +204,13 @@ struct Clip: Identifiable, Codable, Hashable {
     var dropShadow: TextShadow?
     var hueSaturation: HueSaturation?
     var levels: LevelsAdjust?
+    var grain: FilmGrain?
+    /// How the picture combines with what's under it (Blend in the Inspector); nil is Normal at full opacity.
+    var blend: ClipBlend?
     /// Voice Isolation, on a sound clip.
     var voiceIsolation: VoiceIsolation?
+    /// An equalizer, on a sound clip.
+    var eq: Equalizer?
 
     var isFreeze: Bool { freeze == true }
     var playsBackwards: Bool { reversed == true }
@@ -386,6 +413,96 @@ struct VoiceIsolation: Codable, Hashable {
 
 /// Green screen (or blue): that colour taken out of the picture. `threshold` (0-100) is how much of it goes,
 /// `feather` (0-100) how softly the edge goes from kept to taken out.
+/// How a clip's picture combines with the tracks under it, as a layer's blend mode and opacity in Photoshop.
+struct ClipBlend: Codable, Hashable {
+    var on = true
+    /// Screen to start with: the usual one for light leaks, flares and dust shot on black.
+    var mode: BlendMode = .screen
+    /// 0...100.
+    var opacity = 100.0
+    /// Changes nothing: Normal at full opacity.
+    var isNeutral: Bool { mode == .normal && opacity >= 100 }
+}
+
+/// Photoshop's (and Premiere's) blend modes, worked out on the picture's gamma-encoded values as theirs are.
+enum BlendMode: String, Codable, CaseIterable {
+    case normal, darken, multiply, colorBurn, linearBurn, lighten, screen, colorDodge, add
+    case overlay, softLight, hardLight, difference, exclusion, hue, saturation, color, luminosity
+
+    var label: String {
+        switch self {
+        case .normal: "Normal"
+        case .darken: "Darken"
+        case .multiply: "Multiply"
+        case .colorBurn: "Color Burn"
+        case .linearBurn: "Linear Burn"
+        case .lighten: "Lighten"
+        case .screen: "Screen"
+        case .colorDodge: "Color Dodge"
+        case .add: "Add"
+        case .overlay: "Overlay"
+        case .softLight: "Soft Light"
+        case .hardLight: "Hard Light"
+        case .difference: "Difference"
+        case .exclusion: "Exclusion"
+        case .hue: "Hue"
+        case .saturation: "Saturation"
+        case .color: "Color"
+        case .luminosity: "Luminosity"
+        }
+    }
+
+    /// Core Image's filter for it (checked against Photoshop's results); nil for Normal.
+    var filter: String? {
+        switch self {
+        case .normal: nil
+        case .darken: "CIDarkenBlendMode"
+        case .multiply: "CIMultiplyBlendMode"
+        case .colorBurn: "CIColorBurnBlendMode"
+        case .linearBurn: "CILinearBurnBlendMode"
+        case .lighten: "CILightenBlendMode"
+        case .screen: "CIScreenBlendMode"
+        case .colorDodge: "CIColorDodgeBlendMode"
+        case .add: "CILinearDodgeBlendMode"
+        case .overlay: "CIOverlayBlendMode"
+        case .softLight: "CISoftLightBlendMode"
+        case .hardLight: "CIHardLightBlendMode"
+        case .difference: "CIDifferenceBlendMode"
+        case .exclusion: "CIExclusionBlendMode"
+        case .hue: "CIHueBlendMode"
+        case .saturation: "CISaturationBlendMode"
+        case .color: "CIColorBlendMode"
+        case .luminosity: "CILuminosityBlendMode"
+        }
+    }
+
+    /// The menu's groups, as Photoshop's: darkening, lightening, contrast, comparing, colour.
+    static let groups: [[BlendMode]] = [[.normal], [.darken, .multiply, .colorBurn, .linearBurn], [.lighten, .screen, .colorDodge, .add],
+                                         [.overlay, .softLight, .hardLight], [.difference, .exclusion], [.hue, .saturation, .color, .luminosity]]
+
+    /// For agents: color_burn, soft_light…
+    var key: String { rawValue.replacingOccurrences(of: "([A-Z])", with: "_$1", options: .regularExpression).lowercased() }
+    init?(key: String) {
+        guard let m = Self.allCases.first(where: { $0.key == key.lowercased().replacingOccurrences(of: " ", with: "_") }) else { return nil }
+        self = m
+    }
+}
+
+/// Film grain: soft clumps of mixed sizes, with a little colour (as colour film's dye clouds), strongest in the
+/// midtones but never gone from the shadows or highlights, a new pattern every frame.
+struct FilmGrain: Codable, Hashable {
+    var on = true
+    /// How strong, 0...100: 45 is fine cinematic grain.
+    var amount = 45.0
+    /// How big the grains are, 0...100.
+    var size = 30.0
+    /// How uneven: 0 is even, as fine film grain is; up mixes in bigger clumps.
+    var roughness = 10.0
+    /// How much colour is in it, 0...100: 0 is black-and-white film's grain. Optional so earlier saves read as 10.
+    var chroma: Double?
+    var colour: Double { chroma ?? 10 }
+}
+
 struct ChromaKey: Codable, Hashable {
     var on = true
     var blue = false
@@ -570,6 +687,9 @@ extension Project {
         guard !locked.isEmpty else { return ids }
         return Set(clips.filter { ids.contains($0.id) && !locked.contains($0.trackID) }.map(\.id))
     }
+
+    /// An equalizer changes the sound of some clip.
+    var usesEqualizer: Bool { clips.contains { $0.kind == .audio && $0.eq?.active == true } }
 
     /// Whether an audio track is heard, taking mute and solo into account.
     func isAudible(_ track: Track) -> Bool {
@@ -802,6 +922,7 @@ extension Project {
             var right = c
             right.id = UUID()
             right.fadeIn = 0
+            right.transitionIn = nil
             right.trimHead(to: t)
             if let l = c.linkID {
                 let mapped = linkMap[l] ?? UUID()
@@ -814,6 +935,102 @@ extension Project {
             created.insert(right.id)
         }
         return created
+    }
+
+    /// `a` and `b` as the one clip they were cut from, if that's all the cut between them is: the footage runs on
+    /// across it and nothing about either differs, so splitting it there again gives the same two clips.
+    private func joined(_ a: Clip, _ b: Clip) -> Clip? {
+        let frame = 0.5 / fps, eps = 1e-3
+        guard a.trackID == b.trackID, abs(a.end - b.start) < frame, b.transitionIn == nil,
+              a.fadeOut < eps, b.fadeIn < eps else { return nil }
+        var c = a
+        c.duration = b.end - a.start
+        c.fadeOut = b.fadeOut
+        c.fadeOutCurve = b.fadeOutCurve
+        // A zoom or move carries on across the cut: the points past it are the second clip's.
+        func point(_ p: Double?, _ q: Double?) -> Double { p.map { $0 < a.duration - eps ? $0 : a.duration + (q ?? 0) } ?? 0 }
+        if a.transform?.zoom != nil {
+            let m = a.transform?.zoom, n = b.transform?.zoom
+            c.transform?.zoom?.p1 = point(m?.p1, n?.p1); c.transform?.zoom?.p2 = point(m?.p2, n?.p2)
+            c.transform?.zoom?.p3 = point(m?.p3, n?.p3); c.transform?.zoom?.p4 = point(m?.p4, n?.p4)
+        }
+        for k in [\ClipTransform.xMove, \ClipTransform.yMove] where a.transform?[keyPath: k] != nil {
+            let m = a.transform?[keyPath: k], n = b.transform?[keyPath: k]
+            c.transform?[keyPath: k]?.p1 = point(m?.p1, n?.p1); c.transform?[keyPath: k]?.p2 = point(m?.p2, n?.p2)
+            c.transform?[keyPath: k]?.p3 = point(m?.p3, n?.p3); c.transform?[keyPath: k]?.p4 = point(m?.p4, n?.p4)
+        }
+        var left = c, right = c
+        left.fadeOut = 0
+        left.trimTail(to: a.end)
+        right.fadeIn = 0
+        right.transitionIn = nil
+        right.trimHead(to: a.end)
+        func same(_ x: Clip, _ y: Clip) -> Bool {
+            func points(_ c: Clip) -> [Double] {
+                let z = c.transform?.zoom, m = c.transform?.xMove, n = c.transform?.yMove
+                return [c.fadeIn, c.fadeOut, z?.p1 ?? 0, z?.p2 ?? 0, z?.p3 ?? 0, z?.p4 ?? 0, m?.p1 ?? 0, m?.p2 ?? 0, m?.p3 ?? 0,
+                        m?.p4 ?? 0, n?.p1 ?? 0, n?.p2 ?? 0, n?.p3 ?? 0, n?.p4 ?? 0]
+            }
+            // The rest exactly the same; times to within half a frame.
+            func rest(_ c: Clip) -> Clip {
+                var r = c
+                r.id = x.id; r.linkID = nil; r.start = 0; r.duration = 1; r.sourceStart = 0; r.fadeIn = 0; r.fadeOut = 0
+                if c.fadeIn < eps { r.fadeInCurve = nil }
+                if c.fadeOut < eps { r.fadeOutCurve = nil }
+                r.transform?.zoom?.p1 = 0; r.transform?.zoom?.p2 = 0; r.transform?.zoom?.p3 = 0; r.transform?.zoom?.p4 = 0
+                r.transform?.xMove?.p1 = 0; r.transform?.xMove?.p2 = 0; r.transform?.xMove?.p3 = 0; r.transform?.xMove?.p4 = 0
+                r.transform?.yMove?.p1 = 0; r.transform?.yMove?.p2 = 0; r.transform?.yMove?.p3 = 0; r.transform?.yMove?.p4 = 0
+                return r
+            }
+            return abs(x.sourceStart - y.sourceStart) < frame * max(1, y.speed) && zip(points(x), points(y)).allSatisfy { abs($0 - $1) < frame }
+                && rest(x) == rest(y)
+        }
+        return same(left, a) && same(right, b) ? c : nil
+    }
+
+    /// The cut Join Clips takes out next: the joined clips and the ids of the ones they take in. A video and its sound
+    /// are joined together or not at all. With one clip picked, it's the cut at either end of it nearest `t`; with
+    /// more, the first one between them.
+    private func nextJoin(_ ids: Set<UUID>, near t: Double) -> (joined: [Clip], gone: Set<UUID>)? {
+        let picked = linked(ids)
+        guard unlocked(picked) == picked else { return nil }
+        var groups: [UUID: [Clip]] = [:]
+        for c in clips { groups[c.linkID ?? c.id, default: []].append(c) }
+        func group(_ c: Clip) -> [Clip] { groups[c.linkID ?? c.id] ?? [] }
+        let one = Set(clips.filter { picked.contains($0.id) }.map { $0.linkID ?? $0.id }).count == 1
+        var cuts: [(a: Clip, b: Clip)] = []
+        for track in Set(clips.filter { picked.contains($0.id) }.map(\.trackID)) {
+            let order = clips.filter { $0.trackID == track }.sorted { $0.start < $1.start }
+            for (a, b) in zip(order, order.dropFirst()) {
+                let inA = picked.contains(a.id), inB = picked.contains(b.id)
+                if one ? inA != inB : inA && inB { cuts.append((a, b)) }
+            }
+        }
+        cuts.sort { one ? abs($0.a.end - t) < abs($1.a.end - t) : $0.a.end < $1.a.end }
+        for (a, b) in cuts {
+            let ga = group(a), gb = group(b)
+            guard ga.count == gb.count, (a.linkID == nil) == (b.linkID == nil), a.linkID == nil || a.linkID != b.linkID else { continue }
+            let whole = ga.compactMap { x in gb.first { $0.trackID == x.trackID }.flatMap { joined(x, $0) } }
+            if whole.count == ga.count, Set(ga.map(\.trackID)).count == ga.count { return (whole, Set(gb.map(\.id))) }
+        }
+        return nil
+    }
+
+    func canJoin(_ ids: Set<UUID>, near t: Double) -> Bool { !ids.isEmpty && nextJoin(ids, near: t) != nil }
+
+    /// Join Clips: takes out cuts that aren't needed, where a clip was split and both sides are still as they were.
+    /// Returns the clips left.
+    @discardableResult
+    mutating func joinClips(_ ids: Set<UUID>, near t: Double) -> Set<UUID> {
+        var left = linked(ids)
+        let one = Set(clips.filter { left.contains($0.id) }.map { $0.linkID ?? $0.id }).count == 1
+        while let (joined, gone) = nextJoin(left, near: t) {
+            for c in joined { if let i = index(of: c.id) { clips[i] = c } }
+            clips.removeAll { gone.contains($0.id) }
+            left = left.subtracting(gone).union(joined.map(\.id))
+            if one || Set(clips.filter { left.contains($0.id) }.map { $0.linkID ?? $0.id }).count == 1 { break }
+        }
+        return left
     }
 
     mutating func remove(ids: Set<UUID>, ripple: Bool) {
@@ -841,6 +1058,95 @@ extension Project {
         clips.removeAll { on($0) && $0.start >= a - eps && $0.end <= b + eps }
         for i in clips.indices where on(clips[i]) && clips[i].start >= b - eps {
             clips[i].start = max(0, clips[i].start - gap)
+        }
+    }
+
+    /// Ripple Delete: deletes clips and closes the gap on their tracks, and on every other track that's empty there, so
+    /// later titles and sounds stay with their shots. A track with something else playing there (music) stays as it is.
+    /// Taking out something over a picture that stays (a title, a sound effect) closes up its own track only.
+    mutating func rippleDelete(ids: Set<UUID>) {
+        let eps = 0.5 / fps
+        // Lowest first, sounds last: what's deleted along with a shot under it closes up by that shot's length.
+        let depth = Dictionary((videoTracks + audioTracks).enumerated().map { ($1.id, $0) }, uniquingKeysWith: { a, _ in a })
+        let groups = Dictionary(grouping: clips.filter { ids.contains($0.id) }) { $0.linkID ?? $0.id }.values
+            .map { $0.sorted { (depth[$0.trackID] ?? 0, $0.start) < (depth[$1.trackID] ?? 0, $1.start) } }
+            .sorted { (depth[$0[0].trackID] ?? 0, $0[0].start) < (depth[$1[0].trackID] ?? 0, $1[0].start) }
+        var cuts: [(lead: Clip, removed: [Clip])] = []
+        for g in groups {
+            if let i = cuts.firstIndex(where: { $0.lead.start < g[0].end - eps && $0.lead.end > g[0].start + eps }) { cuts[i].removed += g }
+            else { cuts.append((g[0], g)) }
+        }
+        clips.removeAll { ids.contains($0.id) }
+        for (lead, removed) in cuts.sorted(by: { $0.lead.start > $1.lead.start }) {
+            let own = Set(removed.map(\.trackID))
+            let busy = Set(clips.filter { $0.start < lead.end - eps && $0.end > lead.start + eps }.map(\.trackID))
+            let overPicture = videoTracks.contains { busy.contains($0.id) && (depth[$0.id] ?? 0) < (depth[lead.trackID] ?? 0) }
+            var moving = Set((videoTracks + audioTracks).filter { !$0.locked && !busy.contains($0.id) }.map(\.id))
+            if overPicture { moving.formIntersection(own) }
+            // A video and its sound stay together: neither moves if the other's track can't.
+            let later = clips.filter { $0.linkID != nil && $0.start >= lead.end - eps }
+            while let stuck = later.first(where: { c in
+                moving.contains(c.trackID) && !own.contains(c.trackID)
+                    && clips.contains { $0.linkID == c.linkID && $0.id != c.id && !moving.contains($0.trackID) }
+            }) { moving.remove(stuck.trackID) }
+            for i in clips.indices where moving.contains(clips[i].trackID) && clips[i].start >= lead.end - eps {
+                clips[i].start = max(0, clips[i].start - lead.duration)
+            }
+            // Its own track, with something else there: only the time that was taken out of it.
+            for r in removed.sorted(by: { $0.start > $1.start }) where !moving.contains(r.trackID) {
+                for i in clips.indices where clips[i].trackID == r.trackID && clips[i].start >= r.end - 1e-6 {
+                    clips[i].start = max(0, clips[i].start - r.duration)
+                }
+            }
+        }
+    }
+
+    /// Opens `gap` seconds of empty time at `t` on these tracks, the reverse of `rippleRemove`: clips crossing `t`
+    /// are cut there, and everything after moves later together. Locked tracks are left alone.
+    mutating func insertGap(at t: Double, duration gap: Double, tracks: Set<UUID>) {
+        let tracks = tracks.filter { !isLocked($0) }
+        guard gap > 1e-9 else { return }
+        split(ids: Set(clips.filter { tracks.contains($0.trackID) && $0.start < t && $0.end > t }.map(\.id)), at: t)
+        let eps = 0.5 / fps
+        for i in clips.indices where tracks.contains(clips[i].trackID) && clips[i].start >= t - eps { clips[i].start += gap }
+    }
+
+    /// Moves one end of a clip (and the clips in `ids`, linked to it) and everything after it on every unlocked
+    /// track by as much. Longer: later clips make room, and ones already playing there (music) stay whole.
+    /// Shorter: that time comes out of every track, as with Ripple Trim.
+    mutating func rippleTrim(_ clip: Clip, ids: Set<UUID>, start: Double, end: Double) {
+        let every = Set((videoTracks + audioTracks).map(\.id))
+        if end < clip.end { rippleRemove(from: end, to: clip.end, tracks: every) }
+        if end > clip.end {
+            makeRoom(after: clip.end, by: end - clip.end, ids: ids, moving: false)
+            for i in clips.indices where ids.contains(clips[i].id) { clips[i].trimTail(to: clips[i].end + end - clip.end) }
+        }
+        if start > clip.start {
+            // Trimmed rather than cut, so it's still the same clip.
+            for i in clips.indices where ids.contains(clips[i].id) && abs(clips[i].start - clip.start) < 0.5 / fps { clips[i].trimHead(to: start) }
+            rippleRemove(from: clip.start, to: start, tracks: every)
+        }
+        if start < clip.start {
+            let by = clip.start - start
+            makeRoom(after: clip.start, by: by, ids: ids, moving: true)
+            for i in clips.indices where ids.contains(clips[i].id) { clips[i].trimHead(to: clips[i].start - by) }
+        }
+    }
+
+    /// Moves what starts at `t` or later along, with anything linked to it. On a track with one of `ids`, what
+    /// comes after that clip; the clips in `ids` themselves only when `moving`.
+    private mutating func makeRoom(after t: Double, by gap: Double, ids: Set<UUID>, moving: Bool) {
+        let eps = 0.5 / fps
+        var from: [UUID: Double] = [:]
+        for c in clips where ids.contains(c.id) { from[c.trackID] = moving ? c.start : c.end }
+        var later = Set(clips.filter { !ids.contains($0.id) && $0.start >= (from[$0.trackID] ?? t) - eps }.map(\.id))
+        // A sound that starts before its picture goes with it, and so does what follows it on its track.
+        later = linked(later).subtracting(ids)
+        var first: [UUID: Double] = [:]
+        for c in clips where later.contains(c.id) { first[c.trackID] = min(first[c.trackID] ?? .infinity, c.start) }
+        for i in clips.indices where !isLocked(clips[i].trackID) {
+            let c = clips[i]
+            if ids.contains(c.id) ? moving : c.start >= (first[c.trackID] ?? .infinity) - eps { clips[i].start += gap }
         }
     }
 

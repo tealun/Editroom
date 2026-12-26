@@ -271,6 +271,7 @@ struct EditroomApp: App {
             }
             CommandMenu("Clip") {
                 Button("Split at Playhead") { model.splitAtPlayhead() }.keyboardShortcut(keys.menu(.split))
+                Button("Join Clips") { model.joinClips() }.disabled(!model.canJoinClips)
                 Button("Add Dissolve") { model.addTransitionAtPlayhead() }.keyboardShortcut(keys.menu(.addDissolve))
                     .disabled(!model.canAddDissolve)
                 Button("Even Out Audio Levels") { model.evenOutLevels() }
@@ -280,8 +281,12 @@ struct EditroomApp: App {
                     .disabled(!model.canDuplicate)
                 Button("Freeze Frame") { model.freezeFrame() }.keyboardShortcut(keys.menu(.freezeFrame))
                     .disabled(!model.canFreezeFrame)
-                Button("Reverse") { model.reverseSelection() }.keyboardShortcut(keys.menu(.reverse))
-                    .disabled(!model.canReverse)
+                Group {
+                    Button("Reverse") { model.reverseSelection() }.keyboardShortcut(keys.menu(.reverse))
+                        .disabled(!model.canReverse)
+                    Button("Reverse as Group") { model.reverseSelection(asGroup: true) }
+                        .disabled(!model.canReverseAsGroup)
+                }
                 Divider()
                 Button("Copy Properties") { model.copyProperties() }
                     .keyboardShortcut(keys.menu(.copyProperties))
@@ -344,6 +349,7 @@ struct EditroomApp: App {
                 Toggle("Sticky Edges", isOn: bind(\.sticky)).keyboardShortcut(keys.menu(.sticky))
                 Toggle("Skimming", isOn: bind(\.skimming)).keyboardShortcut(keys.menu(.skimming))
                 Toggle("Audio Scrubbing", isOn: bind(\.audioScrub)).keyboardShortcut(keys.menu(.audioScrubbing))
+                Toggle("Video Scopes", isOn: bind(\.showScopes))
             }
             CommandGroup(before: .windowArrangement) {
                 Button("Show Previous Tab") { workspace.selectPrevious() }.keyboardShortcut(keys.menu(.previousTab))

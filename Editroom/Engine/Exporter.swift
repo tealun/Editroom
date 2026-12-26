@@ -153,10 +153,11 @@ final class Exporter: ObservableObject {
             let ceiling = Self.ceiling(settings)
             Task.detached(priority: .userInitiated) {
                 var gain = 0.0
-                var limit: Double?
+                // With an equalizer on, the limiter is always there (see `begin`).
+                var limit: Double? = mix.usesEqualizer ? ceiling : nil
                 if let first = LoudnessMeter.measure(mix) {
                     gain = min(target - first.lufs, 40)
-                    if first.truePeakDB + gain > ceiling {
+                    if first.truePeakDB + gain > ceiling || limit != nil {
                         limit = ceiling
                         // Where the loud moments carry much of the loudness, limiting them takes some off, and making that
                         // up gives the limiter more to do: a few rounds settle it (one, for most mixes).
@@ -204,6 +205,8 @@ final class Exporter: ObservableObject {
             state = .failed("There's no audio on the timeline.")
             return
         }
+        // An equalizer can lift peaks past full, so sound that goes through one always goes through the limiter too.
+        let limit = limit ?? (built.usesEqualizer ? Self.ceiling(settings) : nil)
         do {
             let job = try ExportJob(built: built, settings: settings, size: size, fps: project.fps, url: url, gainDB: gain, limitDB: limit)
             self.job = job
@@ -359,10 +362,13 @@ final class ExportQueue: ObservableObject {
 final class ExportJob {
     struct Cancelled: Error {}
 
-    private let reader: AVAssetReader
+    /// The sound's reader (nil: none). The picture has its own, in `frames`, which can be replaced if it gets stuck.
+    private var reader: AVAssetReader?
+    private var frames: ExportFrames?
     private let writer: AVAssetWriter
-    private var pairs: [(AVAssetReaderOutput, AVAssetWriterInput)] = []
-    private let duration: Double
+    /// The picture (no output: it comes from `frames`) and the sound.
+    private var pairs: [(AVAssetReaderOutput?, AVAssetWriterInput)] = []
+    private let endTime: CMTime
     private let url: URL
     /// An HDR project's export: frames are HLG in Rec.2020.
     private var hdr = false
@@ -375,6 +381,8 @@ final class ExportJob {
     /// The sound is read as floats and worked on (gain, limiter) before it's written.
     private var processing = false
     private var limitedFormat: CMAudioFormatDescription?
+    /// Set when an equalizer changes the sound: it's read through this, in place of the one mix of every track.
+    private var equalized: EqualizedMix?
 
     /// Where the limited sound started, and how many frames of it have gone out.
     private var limitedStart: CMTime?
@@ -383,10 +391,16 @@ final class ExportJob {
     /// A buffer of sound through the limiter: as many frames as went in, from `latency` frames earlier.
     private func limited(_ sample: CMSampleBuffer) -> CMSampleBuffer? {
         guard let block = CMSampleBufferGetDataBuffer(sample) else { return nil }
-        if limitedStart == nil { limitedStart = CMSampleBufferGetPresentationTimeStamp(sample) }
         let length = CMBlockBufferGetDataLength(block)
         var data = [Float](repeating: 0, count: length / 4)
         data.withUnsafeMutableBytes { _ = CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: length, destination: $0.baseAddress!) }
+        return limited(data, from: CMSampleBufferGetPresentationTimeStamp(sample))
+    }
+
+    /// The same for interleaved stereo samples, the first of them starting at `start`.
+    private func limited(_ samples: [Float], from start: CMTime) -> CMSampleBuffer? {
+        var data = samples
+        if limitedStart == nil { limitedStart = start }
         if gain != 1 { for k in data.indices { data[k] *= gain } }
         limiter?.process(&data)
         // The first `latency` frames out are the limiter filling up: silence from before the start, dropped.
@@ -430,24 +444,16 @@ final class ExportJob {
 
     init(built: BuiltTimeline, settings: ExportSettings, size: CGSize, fps: Double, url: URL, gainDB: Double = 0, limitDB: Double? = nil) throws {
         self.url = url
-        duration = built.duration
+        endTime = built.endTime
         try? FileManager.default.removeItem(at: url)
         let wav = settings.format == .wav
-        reader = try AVAssetReader(asset: built.composition)
         writer = try AVAssetWriter(outputURL: url, fileType: wav ? .wav : .mp4)
         writer.shouldOptimizeForNetworkUse = true
 
         if !wav {
             // An HDR project: 10-bit HEVC in HLG, Rec.2020 (H.264 can't carry HDR), as an iPhone records it.
             hdr = built.videoComposition.colorTransferFunction == AVVideoTransferFunction_ITU_R_2100_HLG
-            let output = AVAssetReaderVideoCompositionOutput(
-                videoTracks: built.composition.tracks(withMediaType: .video),
-                videoSettings: [kCVPixelBufferPixelFormatTypeKey as String:
-                                    hdr ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange : kCVPixelFormatType_32BGRA])
-            output.videoComposition = built.videoComposition
-            output.alwaysCopiesSampleData = false
-            guard reader.canAdd(output) else { throw NSError(domain: "Editroom", code: 2, userInfo: [NSLocalizedDescriptionKey: "Couldn't set up video rendering."]) }
-            reader.add(output)
+            frames = try ExportFrames(built: built, hdr: hdr)
 
             var compression: [String: Any] = [
                 AVVideoAverageBitRateKey: settings.videoBitrate(size: size, fps: fps),
@@ -477,14 +483,16 @@ final class ExportJob {
             input.expectsMediaDataInRealTime = false
             guard writer.canAdd(input) else { throw NSError(domain: "Editroom", code: 3, userInfo: [NSLocalizedDescriptionKey: "This resolution isn't supported by the encoder."]) }
             writer.add(input)
-            pairs.append((output, input))
+            pairs.append((nil, input))
         }
 
         if built.hasAudio {
+            let reader = try AVAssetReader(asset: built.composition)
+            self.reader = reader
             // Boosted (> 0 dB track/clip gain) or limited sound is read as 32-bit floats so headroom divided out
             // of `AVAudioMix` (which clamps at 1.0) is restored cleanly without intermediate integer clipping.
             let boost = built.audioBoost
-            let float = limitDB != nil || gainDB != 0 || boost > 1.0001
+            let float = limitDB != nil || gainDB != 0 || boost > 1.0001 || built.usesEqualizer
             processing = float
             gain = Float(pow(10, gainDB / 20)) * boost
             limiter = limitDB.map { PeakLimiter(ceilingDB: $0) }
@@ -505,12 +513,28 @@ final class ExportJob {
                 AVLinearPCMIsBigEndianKey: false,
                 AVLinearPCMIsNonInterleaved: false,
             ]
-            let output = AVAssetReaderAudioMixOutput(audioTracks: built.composition.tracks(withMediaType: .audio), audioSettings: pcm)
-            output.audioMix = built.audioMix
-            output.audioTimePitchAlgorithm = .spectral
-            output.alwaysCopiesSampleData = false
-            if reader.canAdd(output) {
-                reader.add(output)
+            let output: AVAssetReaderOutput
+            var added = false
+            if built.usesEqualizer {
+                // Each track with an equalizer is read on its own, from this same reader.
+                guard let mix = EqualizedMix(built, reader: reader) else {
+                    throw NSError(domain: "Editroom", code: 7, userInfo: [NSLocalizedDescriptionKey: "Couldn't set up the equalizer."])
+                }
+                equalized = mix
+                output = mix.output
+                added = true
+            } else {
+                let mixed = AVAssetReaderAudioMixOutput(audioTracks: built.composition.tracks(withMediaType: .audio), audioSettings: pcm)
+                mixed.audioMix = built.audioMix
+                mixed.audioTimePitchAlgorithm = .spectral
+                mixed.alwaysCopiesSampleData = false
+                output = mixed
+                if reader.canAdd(mixed) {
+                    reader.add(mixed)
+                    added = true
+                }
+            }
+            if added {
                 var stereo = AudioChannelLayout()
                 stereo.mChannelLayoutTag = kAudioChannelLayoutTag_Stereo
                 let layout = Data(bytes: &stereo, count: MemoryLayout<AudioChannelLayout>.size)
@@ -537,14 +561,97 @@ final class ExportJob {
 
     func run(progress: @escaping (Double) -> Void, completion: @escaping (Error?) -> Void) {
         guard writer.startWriting() else { return completion(writer.error ?? Cancelled()) }
-        guard reader.startReading() else {
+        do {
+            try frames?.start()
+            if let reader, !reader.startReading() { throw reader.error ?? Cancelled() }
+        } catch {
+            frames?.stop()
             writer.cancelWriting()
-            return completion(reader.error ?? Cancelled())
+            return completion(error)
         }
         writer.startSession(atSourceTime: .zero)
 
+        let lock = NSLock()
+        var completed = false
+        // Set by whichever ends the export first: the watchdog, or the tracks running out.
+        var claimed = false
+        // Time awake, so a Mac that slept mid-export isn't taken for a stall.
+        var lastActivity = ProcessInfo.processInfo.systemUptime
+        let watchdog = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
+        // One for each track, held while it reads or appends a sample: the reader and writer mustn't be
+        // cancelled from another thread in the middle of either (cancelling the reader under a read crashes).
+        let busy = pairs.map { _ in NSLock() }
+
+        func touch() {
+            lock.lock()
+            lastActivity = ProcessInfo.processInfo.systemUptime
+            lock.unlock()
+        }
+
+        func stopped() -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return claimed
+        }
+
+        func finish(_ error: Error?) {
+            lock.lock()
+            guard !completed else { lock.unlock(); return }
+            completed = true
+            lock.unlock()
+            watchdog.cancel()
+            completion(error)
+        }
+
+        // Detect VideoToolbox / AVAssetWriter stalls or silent failures so exports never hang forever.
+        watchdog.schedule(deadline: .now() + 5, repeating: 5)
+        watchdog.setEventHandler { [weak self] in
+            guard let self else { watchdog.cancel(); return }
+            if self.cancelled { return }
+            lock.lock()
+            let done = completed
+            let taken = claimed
+            let idle = ProcessInfo.processInfo.systemUptime - lastActivity
+            lock.unlock()
+            if done { watchdog.cancel(); return }
+            if taken {
+                // Either this watchdog has ended the export, or the writer is finishing: a failure there still ends it.
+                if self.writer.status == .failed { finish(self.writer.error ?? Cancelled()) }
+                return
+            }
+
+            let error: Error
+            if self.reader?.status == .failed || self.writer.status == .failed {
+                error = self.reader?.error ?? self.writer.error
+                    ?? NSError(domain: "Editroom", code: 5, userInfo: [NSLocalizedDescriptionKey: "Export failed unexpectedly."])
+            } else if idle >= 90 {
+                error = NSError(domain: "Editroom", code: 6, userInfo: [
+                    NSLocalizedDescriptionKey: "Export stalled — the video encoder stopped responding. Try exporting at a lower resolution or shorter segment."
+                ])
+            } else {
+                return
+            }
+            lock.lock()
+            if claimed { lock.unlock(); return }
+            claimed = true
+            lock.unlock()
+
+            // With no read or append under way the reader and writer can be cancelled from here. If a track is
+            // stuck in one, the export is reported as over and the reader is cancelled once that call returns.
+            let held = busy.filter { $0.lock(before: Date().addingTimeInterval(2)) }
+            self.frames?.stop()
+            if held.count == busy.count {
+                self.reader?.cancelReading()
+                self.writer.cancelWriting()
+            }
+            held.forEach { $0.unlock() }
+            try? FileManager.default.removeItem(at: self.url)
+            finish(error)
+        }
+        watchdog.resume()
+
         let group = DispatchGroup()
-        let total = max(duration, 0.001)
+        let total = max(endTime.seconds, 0.001)
         for (index, pair) in pairs.enumerated() {
             let (output, input) = pair
             let queue = DispatchQueue(label: "editroom.export.\(index)")
@@ -553,68 +660,119 @@ final class ExportJob {
             // The limiter's last moments, once the sound has all been read, still to go in.
             var tail: CMSampleBuffer?
             var tailDone = false
+            var trackFinished = false
+            let equalized = output is AVAssetReaderAudioMixOutput ? self.equalized : nil
+            func finishTrack() {
+                guard !trackFinished else { return }
+                trackFinished = true
+                busy[index].withLock { input.markAsFinished() }
+                group.leave()
+            }
             group.enter()
             input.requestMediaDataWhenReady(on: queue) { [weak self] in
                 while input.isReadyForMoreMediaData {
-                    guard let self, !self.cancelled else {
-                        input.markAsFinished()
-                        group.leave()
-                        return
-                    }
-                    if let t = tail {
-                        tail = nil
-                        tailDone = true
-                        if !input.append(t) { input.markAsFinished(); group.leave(); return }
-                        continue
-                    }
-                    guard var sample = output.copyNextSampleBuffer() else {
-                        if limiting, !tailDone, let t = self.limitedTail() {
-                            tail = t
-                            continue
+                    let keepGoing = autoreleasepool { () -> Bool in
+                        guard let self, !self.cancelled, !stopped(), self.frames?.error == nil else {
+                            finishTrack()
+                            return false
                         }
-                        input.markAsFinished()
-                        group.leave()
-                        return
-                    }
-                    if limiting {
-                        guard let limited = self.limited(sample) else { continue }
-                        sample = limited
-                    }
-                    if index == 0 {
-                        let p = CMSampleBufferGetPresentationTimeStamp(sample).seconds / total
-                        if p - lastReported >= 0.005 {
-                            lastReported = p
-                            progress(min(1, p))
+                        if let t = tail {
+                            tail = nil
+                            tailDone = true
+                            if !busy[index].withLock({ input.append(t) }) || stopped() { finishTrack(); return false }
+                            touch()
+                            return true
                         }
+                        var read: CMSampleBuffer?
+                        var samples: [Float]?
+                        if let equalized {
+                            // Its outputs are all read here, under the one lock.
+                            samples = busy[index].withLock { equalized.next() }
+                        } else if let output {
+                            read = busy[index].withLock { output.copyNextSampleBuffer() }
+                        } else {
+                            // Not under the lock: it can wait a long time, and nothing here is cancelled from outside.
+                            read = self.frames?.next(cancelled: { self.cancelled || stopped() }, restarted: touch)
+                        }
+                        if stopped() { finishTrack(); return false }
+                        guard read != nil || samples != nil else {
+                            if limiting, !tailDone, let t = self.limitedTail() {
+                                tail = t
+                                return true
+                            }
+                            finishTrack()
+                            return false
+                        }
+                        let sample: CMSampleBuffer
+                        if let samples {
+                            guard let limited = self.limited(samples, from: .zero) else { return true }
+                            sample = limited
+                        } else if limiting, let read {
+                            guard let limited = self.limited(read) else { return true }
+                            sample = limited
+                        } else {
+                            sample = read!
+                        }
+                        if index == 0 {
+                            let p = CMSampleBufferGetPresentationTimeStamp(sample).seconds / total
+                            if p - lastReported >= 0.005 {
+                                lastReported = p
+                                progress(min(1, p))
+                            }
+                        }
+                        // Frames are Rec.709 once composited (HLG in an HDR project), whatever the sources were. Without
+                        // this the encoder sees a source's tags (or ICC profile) and converts the colours a second time.
+                        if let frame = CMSampleBufferGetImageBuffer(sample) {
+                            // Audio can extend the composition a few ticks past the last video
+                            // boundary. Keep those samples without encoding an extra black frame.
+                            guard sample.presentationTimeStamp < self.endTime else { return true }
+                            TimelineCompositor.tag(frame, hdr: self.hdr)
+                        }
+                        if !busy[index].withLock({ input.append(sample) }) || stopped() {
+                            finishTrack()
+                            return false
+                        }
+                        touch()
+                        return true
                     }
-                    // Frames are Rec.709 once composited (HLG in an HDR project), whatever the sources were. Without
-                    // this the encoder sees a source's tags (or ICC profile) and converts the colours a second time.
-                    if let frame = CMSampleBufferGetImageBuffer(sample) {
-                        TimelineCompositor.tag(frame, hdr: self.hdr)
-                    }
-                    if !input.append(sample) {
-                        input.markAsFinished()
-                        group.leave()
-                        return
-                    }
+                    if !keepGoing { return }
                 }
             }
         }
 
         group.notify(queue: .global(qos: .userInitiated)) { [self] in
+            lock.lock()
+            let byWatchdog = claimed
+            claimed = true
+            lock.unlock()
+            if byWatchdog {
+                // The watchdog has ended the export and removed the file. No track is reading now, so the reader
+                // can go if the watchdog had to leave it (the locks keep this apart from a watchdog still at work).
+                // Not the writer: cancelling it removes whatever is at its path, by now perhaps a newer export.
+                busy.forEach { $0.lock() }
+                reader?.cancelReading()
+                busy.forEach { $0.unlock() }
+                return
+            }
+            frames?.stop()
             if cancelled {
-                reader.cancelReading()
+                reader?.cancelReading()
                 writer.cancelWriting()
                 try? FileManager.default.removeItem(at: url)
-                completion(Cancelled())
-            } else if reader.status == .failed {
+                finish(Cancelled())
+            } else if let error = frames?.error {
+                reader?.cancelReading()
                 writer.cancelWriting()
-                completion(reader.error ?? Cancelled())
+                try? FileManager.default.removeItem(at: url)
+                finish(error)
+            } else if reader?.status == .failed {
+                writer.cancelWriting()
+                finish(reader?.error ?? Cancelled())
             } else if writer.status == .failed {
-                completion(writer.error ?? Cancelled())
+                finish(writer.error ?? Cancelled())
             } else {
                 writer.finishWriting { [self] in
-                    completion(writer.status == .completed ? nil : (writer.error ?? Cancelled()))
+                    finish(writer.status == .completed ? nil : (writer.error ?? Cancelled()))
                 }
             }
         }

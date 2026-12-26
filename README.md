@@ -1,4 +1,4 @@
-<p align="center"><img src="docs/icon.png" width="128" alt="Editroom icon"></p>
+<p align="left"><img src="docs/readme-icon.png" width="108" alt="Editroom icon"></p>
 
 # Editroom
 
@@ -22,11 +22,13 @@ Download the latest release from [GitHub Releases](https://github.com/robbietilt
 - Markers and in/out points, to mark the moments that matter and work on or export just part of your edit
 - Split, ripple delete, close gaps, detach audio, duplicate, freeze frame and reverse
 - Text and solids, on as many video and audio tracks as you need
+- Transparent video overlays (ProRes 4444 and HEVC with alpha) in playback, scrubbing and export
 - Editable keyboard shortcuts
 
 ### Color
 - Color grading: load your own LUTs or pick a look, then fine-tune exposure, contrast, white balance and saturation
 - Copy a grade from one clip and paste it onto others
+- Video scopes beside the viewer: waveform, RGB parade and vectorscope, in SDR and HDR
 
 ### Speed and transitions
 - Speed ramps: slow down part of a clip, then ease back to normal speed
@@ -37,6 +39,8 @@ Download the latest release from [GitHub Releases](https://github.com/robbietilt
 - Cut to the beat: cuts land on the beat of your music automatically
 - Solo, mute and set levels per track, with meters and waveforms
 - Even out audio levels across clips
+- Equalizer on any sound clip: presets like Clearer Voice and Background Music, or set Bass, Mid and Treble yourself
+- Voice Isolation: keep the voice and take out background noise
 
 ### Export
 - Loudness targets: export at the right level for YouTube, podcasts or broadcast (-14 LUFS and others), no audio know-how needed

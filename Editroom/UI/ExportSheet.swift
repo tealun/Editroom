@@ -93,13 +93,14 @@ struct ExportSheet: View {
         return VStack(spacing: 8) {
             row("Filename") {
                 HStack(spacing: 0) {
+                    // The name takes the row and scrolls inside it; the extension Editroom adds stays pinned at the end.
                     TextField("", text: $name)
                         .textFieldStyle(.plain)
-                        .fixedSize()
                         .focused($nameFocused)
                     Text("." + settings.fileExtension)
-                        .padding(.leading, -4)
-                    Spacer(minLength: 0)
+                        .foregroundStyle(SheetStyle.label)
+                        .fixedSize()
+                        .padding(.leading, 6)
                 }
                 .font(.system(size: 11.5, weight: .medium))
                 .foregroundStyle(SheetStyle.text)
@@ -297,7 +298,7 @@ struct ExportSheet: View {
                 xmlSummaryLine("slider.horizontal.3", "Cuts, transforms, speed, dissolves, audio levels\(markers > 0 ? ", \(markers) markers" : "")")
             }
             Spacer(minLength: 0)
-            Text("Editroom-only effects (color grades, voice isolation, speed ramps) don't transfer via XML.")
+            Text("Editroom-only effects (color grades, voice isolation, equalizers, speed ramps) don't transfer via XML.")
                 .font(.system(size: 10.5))
                 .foregroundStyle(SheetStyle.label.opacity(0.8))
                 .fixedSize(horizontal: false, vertical: true)

@@ -9,7 +9,8 @@ struct BuiltTimeline {
     /// may be split per time interval so AVFoundation only decodes active video tracks.
     let scrubInstruction: TimelineInstruction
     let audioMix: AVAudioMix?
-    let duration: Double
+    let endTime: CMTime
+    var duration: Double { endTime.seconds }
     let signature: Int
     let hasAudio: Bool
     /// Each timeline audio track's composition tracks (only tracks with sound on them): one, or more where
@@ -20,6 +21,10 @@ struct BuiltTimeline {
     var audioBoost: Float = 1
     /// Per-track clip headroom factor (> 1) when `keepAllTracks == true` (playback), applied in `AudioStream`.
     var audioTrackBoosts: [UUID: Float] = [:]
+    /// Clips' equalizers, by the track they're on (tracks with sound only).
+    var equalizers: [UUID: [EqualizerSpan]] = [:]
+    /// An equalizer changes this sound: an export reads it through `EqualizedMix`.
+    var usesEqualizer: Bool { hasAudio && !equalizers.isEmpty }
 }
 
 /// A tiny black movie stretched under everything so the composition always has video to drive rendering.
@@ -65,8 +70,49 @@ enum CompositionBuilder {
     static func frameDuration(fps: Double) -> CMTime {
         let rounded = fps.rounded()
         if abs(fps - rounded) < 0.001 { return CMTime(value: 1, timescale: CMTimeScale(rounded)) }
-        // NTSC style rates: 23.976, 29.97, 59.94
+        // NTSC style rates: 23.976, 29.97, 59.94, 119.88
         return CMTime(value: 1001, timescale: CMTimeScale((fps * 1.001).rounded()) * 1000)
+    }
+
+    // 60,000 ticks/s puts odd 23.976 and 119.88 frames between ticks. Keep every
+    // supported output frame representable without changing audio or source trims.
+    private static func videoTime(_ seconds: Double) -> CMTime {
+        CMTime(value: CMTimeValue((seconds * 120_000).rounded()), timescale: 120_000)
+    }
+
+    /// Saved edits use frame / display fps (e.g. 29.97), while AVFoundation requests
+    /// frame * 1001 / 30000. Even a one-tick late track leaves the compositor with
+    /// no incoming picture (#68). Resolve both sides of a cut on the output clock.
+    private struct VideoGrid {
+        let fps: Double
+        let frame: CMTime
+
+        init(fps: Double) {
+            self.fps = fps
+            frame = frameDuration(fps: fps)
+        }
+
+        func boundary(_ t: Double) -> Double {
+            func at(_ index: Double) -> Double {
+                index * Double(frame.value) / Double(frame.timescale)
+            }
+            let exact = at((t / frame.seconds).rounded())
+            // Include the same sliver the compositor treats as the next layer.
+            if t >= exact - RenderLayer.cutTolerance && t <= exact + RenderLayer.cutTolerance { return exact }
+            // The clocks drift farther apart on long timelines. Recognize edits
+            // snapped on the saved grid, leaving intentional subframe cuts alone.
+            let index = (t * fps).rounded()
+            return abs(t - index / fps) <= 1 / Double(timescale) ? at(index) : t
+        }
+
+        func aligned(_ clip: Clip) -> Clip {
+            let start = boundary(clip.start), end = boundary(clip.end)
+            guard end > start else { return clip }
+            var result = clip
+            result.start = start
+            result.duration = end - start
+            return result
+        }
     }
 
     static func previewSize(for project: Project) -> CGSize {
@@ -99,12 +145,14 @@ enum CompositionBuilder {
                 offset = CGPoint(x: ox, y: canvas.height - renderSize.height - top)
             }
         }
-        let total = project.duration
+        let grid = VideoGrid(fps: project.fps)
+        let total = includeVideo ? grid.boundary(project.duration) : project.duration
         guard total > 0 else { return nil }
+        let endTime = includeVideo ? videoTime(total) : time(total)
         let comp = AVMutableComposition()
         var hasher = Hasher()
         hasher.combine(Int(renderSize.width)); hasher.combine(Int(renderSize.height))
-        hasher.combine(project.fps); hasher.combine(time(total).value)
+        hasher.combine(project.fps); hasher.combine(endTime.value)
         // HDR (HLG): HDR clips come through composition tracks as they are, SDR clips are read from their files
         // (AVFoundation would brighten them into HDR), and everything is put together in HDR.
         let hdr = project.isHDR
@@ -113,7 +161,7 @@ enum CompositionBuilder {
 
         if let base = BaseVideo.track, let t = comp.addMutableTrack(withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid) {
             try? t.insertTimeRange(BaseVideo.range, of: base, at: .zero)
-            t.scaleTimeRange(CMTimeRange(start: .zero, duration: BaseVideo.range.duration), toDuration: time(total))
+            t.scaleTimeRange(CMTimeRange(start: .zero, duration: BaseVideo.range.duration), toDuration: endTime)
             hasher.combine(1)
         }
 
@@ -139,11 +187,12 @@ enum CompositionBuilder {
                         requiredTracks.removeSubrange(tracksBefore...)
                     }
                 }
-                let clips = clipsByTrack[track.id] ?? []
+                let clips = (clipsByTrack[track.id] ?? []).map(grid.aligned)
                 // Clips alternate between two composition tracks, so neighbours can overlap in a transition.
                 var compTracks: [AVMutableCompositionTrack?] = [nil, nil]
                 var cursors: [CMTime] = [.zero, .zero]
                 for (index, clip) in clips.enumerated() {
+                    let color = clip.assetID.flatMap { media.runtimes[$0] }?.color(for: clip) ?? .standard
                     let plan: TransitionPlan
                     if hasTransitions && clip.kind != .audio {
                         let prev = index > 0 && clips[index - 1].kind != .audio && abs(clips[index - 1].end - clip.start) <= tol ? clips[index - 1] : nil
@@ -164,26 +213,28 @@ enum CompositionBuilder {
                         shown.sourceStart = clip.sourceTime(at: shown.start)
                         hash(shown, media: media, into: &hasher)
                         let limit = Int(max(canvas.width, canvas.height).rounded())
-                        let fills = asset.height > 0 && canvas.height > 0 && abs((Double(asset.width) / Double(asset.height)) / Double(canvas.width / canvas.height) - 1) < 0.005
+                        let fills = !rt.hasAlpha && asset.height > 0 && canvas.height > 0 && abs((Double(asset.width) / Double(asset.height)) / Double(canvas.width / canvas.height) - 1) < 0.005
                         layers.append(RenderLayer(clip: clip, source: .reversed(frames, rt.orientation, limit: limit, clock: SourceClock(shown), length: length),
-                                                  cube: GradeBaker.cube(for: clip.grade), color: rt.sourceColor, plan: plan,
+                                                  cube: GradeBaker.cube(for: clip.grade, log: color.isLog), color: color, plan: plan,
                                                   scrub: rt.sourceColor.isStandard ? ScrubSource(asset: id, clock: SourceClock(shown), reversedLength: length) : nil,
-                                                  fillsCanvas: fills))
-                    case .video where clip.assetID.flatMap { media.runtimes[$0] }.map { hdr ? !$0.sourceColor.isHDR : !$0.sourceColor.isStandard } == true:
+                                                  fillsCanvas: fills, hasAlpha: rt.hasAlpha))
+                    case .video where clip.assetID.flatMap { media.runtimes[$0] }.map { $0.hasAlpha || (hdr ? !$0.sourceColor.isHDR : !$0.sourceColor.isStandard) } == true:
                         // Read from the file as it plays, so the compositor gets the file's own pixels; no composition
-                        // track needed. An SDR project: HDR and Log. An HDR project: SDR and Log.
-                        guard let id = clip.assetID, let rt = media.runtimes[id], let frames = rt.reverseFrames else { continue }
+                        // track needed. Alpha uses RGB here because composition tracks negotiate opaque YUV.
+                        // An SDR project: HDR and Log. An HDR project: SDR and Log.
+                        guard let id = clip.assetID, let rt = media.runtimes[id],
+                              let frames = hdr && rt.sourceColor.isHDR ? rt.hdrFrames : rt.reverseFrames else { continue }
                         var shown = clip
                         shown.start -= plan.leadIn
                         if !clip.isFreeze { shown.sourceStart = clip.sourceTime(at: shown.start) }
                         hash(shown, media: media, into: &hasher)
                         let limit = Int(max(canvas.width, canvas.height).rounded())
                         let asset = project.asset(id)
-                        let fills = asset.map { $0.height > 0 && canvas.height > 0 && abs((Double($0.width) / Double($0.height)) / Double(canvas.width / canvas.height) - 1) < 0.005 } ?? false
+                        let fills = !rt.hasAlpha && (asset.map { $0.height > 0 && canvas.height > 0 && abs((Double($0.width) / Double($0.height)) / Double(canvas.width / canvas.height) - 1) < 0.005 } ?? false)
                         layers.append(RenderLayer(clip: clip, source: .decoded(frames, rt.orientation, limit: limit, clock: SourceClock(shown)),
-                                                  cube: GradeBaker.cube(for: clip.grade), color: rt.sourceColor, plan: plan,
+                                                  cube: GradeBaker.cube(for: clip.grade, log: color.isLog), color: color, plan: plan,
                                                   scrub: rt.sourceColor.isStandard ? ScrubSource(asset: id, clock: SourceClock(shown)) : nil,
-                                                  fillsCanvas: fills))
+                                                  fillsCanvas: fills, hasAlpha: rt.hasAlpha))
                     case .video:
                         guard let id = clip.assetID, let rt = media.runtimes[id], let src = rt.videoTrack else { continue }
                         let lane = index % 2
@@ -200,7 +251,7 @@ enum CompositionBuilder {
                         hash(shown, media: media, into: &hasher)
                         let asset = project.asset(id)
                         let fills = asset.map { $0.height > 0 && canvas.height > 0 && abs((Double($0.width) / Double($0.height)) / Double(canvas.width / canvas.height) - 1) < 0.005 } ?? false
-                        layers.append(RenderLayer(clip: clip, source: .track(ct.trackID, rt.orientation), cube: GradeBaker.cube(for: clip.grade), color: rt.sourceColor, plan: plan,
+                        layers.append(RenderLayer(clip: clip, source: .track(ct.trackID, rt.orientation), cube: GradeBaker.cube(for: clip.grade, log: color.isLog), color: color, plan: plan,
                                                   scrub: rt.sourceColor.isStandard ? ScrubSource(asset: id, clock: SourceClock(shown)) : nil,
                                                   fillsCanvas: fills))
                     case .image:
@@ -311,19 +362,30 @@ enum CompositionBuilder {
                     let gain = Float(trackGain * dbToLinear(clip.gainDB)) / headroom
                     let spans = duckSpans ?? []
                     let retimed = abs(clip.speed - 1) > 1e-6 || clip.isRamped
+                    // How a sound keeps its pitch at another speed is set per composition track. A steady speed up to
+                    // double gets the time-domain method, which keeps a voice clear where the spectral one smears it.
+                    // That method re-splices everything on its track, sound at normal speed included, so those clips
+                    // get a track to themselves. A ramp is cut into many short pieces, which only the spectral method
+                    // joins cleanly, and faster than about 2.6x the time-domain one can stall an export when its track
+                    // ends before another does, so those keep the spectral one.
+                    let timeDomain = retimed && !clip.isRamped && clip.speed <= 2 + 1e-6
                     for source in sources {
                         let at = time(clip.start)
-                        if !rolls.contains(where: { $0.cursor <= at }) {
+                        let fits = { (roll: (track: AVMutableCompositionTrack, params: AVMutableAudioMixInputParameters, cursor: CMTime)) in
+                            roll.cursor <= at && (roll.params.audioTimePitchAlgorithm == .timeDomain) == timeDomain
+                        }
+                        if !rolls.contains(where: fits) {
                             guard let ct = comp.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid) else { continue }
                             let p = AVMutableAudioMixInputParameters(track: ct)
+                            if timeDomain { p.audioTimePitchAlgorithm = .timeDomain }
                             mixParams.append(p)
                             audioTracks[track.id, default: []].append(ct.trackID)
                             rolls.append((ct, p, .zero))
                         }
-                        guard let r = rolls.firstIndex(where: { $0.cursor <= at }),
+                        guard let r = rolls.firstIndex(where: fits),
                               insert(clip, source: source.track, range: source.range, into: rolls[r].track, cursor: &rolls[r].cursor) else { continue }
                         let p = rolls[r].params
-                        if retimed { p.audioTimePitchAlgorithm = .spectral }
+                        if retimed, !timeDomain { p.audioTimePitchAlgorithm = .spectral }
                         // Its volume is set up to its scheduled end (a crossfade's included) even where its media runs out
                         // sooner, and two ramps may never overlap on one track (AVFoundation throws, issue #22): the next
                         // sound starts on this track no earlier.
@@ -390,7 +452,7 @@ enum CompositionBuilder {
         }
 
         let vc = AVMutableVideoComposition()
-        vc.frameDuration = frameDuration(fps: project.fps)
+        vc.frameDuration = grid.frame
         vc.renderSize = renderSize
         if hdr {
             // HLG in Rec.2020: HDR clips' composition tracks arrive as they are (PQ made HLG).
@@ -407,7 +469,7 @@ enum CompositionBuilder {
             vc.colorTransferFunction = AVVideoTransferFunction_ITU_R_709_2
             vc.colorYCbCrMatrix = AVVideoYCbCrMatrix_ITU_R_709_2
         }
-        let range = CMTimeRange(start: .zero, duration: CMTimeMaximum(comp.duration, time(total)))
+        let range = CMTimeRange(start: .zero, duration: CMTimeMaximum(comp.duration, endTime))
         // Captions: read from what's said in the captioned clips, unless the caption track is hidden.
         var captions: [CaptionLayer] = []
         if includeVideo, let track = project.captions, !track.hidden {
@@ -427,9 +489,11 @@ enum CompositionBuilder {
             mix?.inputParameters = mixParams
         }
 
+        let equalizers = project.equalizerSpans.filter { audioTracks[$0.key] != nil }
         return BuiltTimeline(composition: comp.copy() as! AVComposition, videoComposition: vc, scrubInstruction: fullInstruction,
-                             audioMix: mix, duration: total, signature: hasher.finalize(), hasAudio: !mixParams.isEmpty,
-                             audioTracks: audioTracks, audioBoost: audioBoost, audioTrackBoosts: audioTrackBoosts)
+                             audioMix: mix, endTime: endTime, signature: hasher.finalize(), hasAudio: !mixParams.isEmpty,
+                             audioTracks: audioTracks, audioBoost: audioBoost, audioTrackBoosts: audioTrackBoosts,
+                             equalizers: equalizers)
     }
 
     /// Splits the timeline into contiguous intervals whenever the set of active video composition tracks changes,
@@ -443,8 +507,8 @@ enum CompositionBuilder {
         cuts.reserveCapacity(layers.count * 2 + 2)
         for layer in layers {
             if case .track = layer.source {
-                let s = CMTimeClampToRange(time(layer.start), range: range)
-                let e = CMTimeClampToRange(time(layer.end), range: range)
+                let s = CMTimeClampToRange(videoTime(layer.start), range: range)
+                let e = CMTimeClampToRange(videoTime(layer.end), range: range)
                 if s > start && s < end { cuts.append(s) }
                 if e > start && e < end { cuts.append(e) }
             }
@@ -513,8 +577,9 @@ enum CompositionBuilder {
     /// Places one clip's media on a composition track, applying speed by scaling the inserted range.
     private static func insert(_ clip: Clip, source: AVAssetTrack, range: CMTimeRange,
                                into track: AVMutableCompositionTrack, cursor: inout CMTime) -> Bool {
-        let start = time(clip.start)
-        let end = time(clip.end)
+        let position = clip.kind == .video ? videoTime : time
+        let start = position(clip.start)
+        let end = position(clip.end)
         guard start >= cursor, end > start else { return false }
         if clip.isFreeze {
             // One source frame stretched over the whole clip.
@@ -558,7 +623,8 @@ enum CompositionBuilder {
     private static func insertRamped(_ clip: Clip, source: AVAssetTrack, range: CMTimeRange,
                                      into track: AVMutableCompositionTrack, cursor: inout CMTime) -> Bool {
         guard let ramp = clip.ramp else { return false }
-        let start = time(clip.start)
+        let position = clip.kind == .video ? videoTime : time
+        let start = position(clip.start)
         guard start >= cursor, clip.duration > 0 else { return false }
         let lo = range.start.seconds, hi = range.end.seconds
         let s0 = max(lo, clip.sourceStart)
@@ -574,7 +640,7 @@ enum CompositionBuilder {
         var at = start
         for (a, b) in zip(cuts, cuts.dropFirst()) where b - a > 1e-6 {
             let srcRange = CMTimeRange(start: time(a), end: time(b))
-            let end = time(clip.start + clip.timelineSpan(from: clip.sourceStart, to: b))
+            let end = position(clip.start + clip.timelineSpan(from: clip.sourceStart, to: b))
             guard srcRange.duration > .zero, end > at else { continue }
             do { try track.insertTimeRange(srcRange, of: source, at: at) } catch { return false }
             if srcRange.duration != end - at { track.scaleTimeRange(CMTimeRange(start: at, duration: srcRange.duration), toDuration: end - at) }
@@ -615,11 +681,15 @@ enum TextRenderer {
         let para = NSMutableParagraphStyle()
         para.alignment = .center
         let c = style.color
-        let attr = NSAttributedString(string: style.string, attributes: [
+        let attr = NSMutableAttributedString(string: style.string, attributes: [
             .font: font(style, size: pt),
             .foregroundColor: NSColor(srgbRed: c.r, green: c.g, blue: c.b, alpha: c.a),
             .paragraphStyle: para,
         ])
+        // Space between letters, on top of the font's kerning.
+        if let tracking = style.tracking, tracking != 0 {
+            attr.addAttribute(.tracking, value: CGFloat(tracking / 100) * pt, range: NSRange(location: 0, length: attr.length))
+        }
         let opts: NSString.DrawingOptions = [.usesLineFragmentOrigin, .usesFontLeading]
         let bounds = attr.boundingRect(with: CGSize(width: renderSize.width * 0.94, height: .greatestFiniteMagnitude), options: opts)
         // Sizes given for a 1080-pixel-tall frame, at this one's size.
@@ -642,7 +712,7 @@ enum TextRenderer {
         if let shadow {
             // One shadow for the letters and their outline together, not one for each.
             let s = shadow.color
-            ctx.setShadow(offset: CGSize(width: 0, height: -CGFloat(shadow.distance) * k), blur: CGFloat(shadow.blur) * k,
+            ctx.setShadow(offset: shadow.offset(scale: k), blur: CGFloat(shadow.blur) * k,
                           color: CGColor(srgbRed: s.r, green: s.g, blue: s.b, alpha: CGFloat(shadow.opacity)))
             ctx.beginTransparencyLayer(auxiliaryInfo: nil)
         }
@@ -669,4 +739,5 @@ enum TextRenderer {
         cache[key] = image
         return image
     }
+
 }

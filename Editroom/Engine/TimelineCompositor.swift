@@ -10,13 +10,17 @@ struct ScrubSource {
     var reversedLength: Double? = nil
 
     func time(at t: Double) -> Double {
-        let s = clock.source(at: t - 1e-4)
+        let s = clock.source(at: t - RenderLayer.cutTolerance)
         return reversedLength.map { $0 - s } ?? s
     }
 }
 
 /// One visual element on the timeline, already resolved for a specific render size.
 struct RenderLayer {
+    /// Look just inside the incoming layer at a cut. Only layer selection gets
+    /// this tolerance; source frames are read at the original timestamp.
+    static let cutTolerance = 1e-4
+
     enum Source {
         case track(CMPersistentTrackID, CGImagePropertyOrientation)
         case image(CIImage)
@@ -42,14 +46,20 @@ struct RenderLayer {
     let inCurve: FadeCurve
     let outCurve: FadeCurve
     let source: Source
+    let clipID: UUID
     /// Baked colour cube for this clip's grade, if it has one.
     let cube: Data?
     /// How the source file's picture is encoded; HDR and Log are converted to Rec.709 first.
     let color: SourceColor
+    /// A Log clip's Exposure, Temperature and Highlights, applied in its conversion.
+    let camera: SourceColor.Camera
     let transform: ClipTransform?
     /// Added effects that are on (nil when there's none, or it's switched off).
     let mask: ClipMask?
     let greenScreen: ChromaKey?
+    let grain: FilmGrain?
+    /// A blend mode or opacity (nil: Normal at full opacity, drawn over what's under it as ever).
+    let blend: ClipBlend?
     let dropShadow: TextShadow?
     /// Hue/Saturation and Levels, as one colour table (nil: neither, or both off).
     let adjust: Data?
@@ -57,18 +67,25 @@ struct RenderLayer {
     let scrub: ScrubSource?
     /// True when the fitted source fills the entire canvas with no transparent edges (enables opaque occlusion culling).
     let fillsCanvas: Bool
+    /// MetalFX's spatial scaler produces opaque output; transparent footage uses the ordinary resize.
+    let hasAlpha: Bool
 
     init(clip: Clip, source: Source, cube: Data? = nil, color: SourceColor = .standard, plan: TransitionPlan = TransitionPlan(),
-         scrub: ScrubSource? = nil, fillsCanvas: Bool = false) {
+         scrub: ScrubSource? = nil, fillsCanvas: Bool = false, hasAlpha: Bool = false) {
         self.scrub = scrub
         self.fillsCanvas = fillsCanvas
+        self.hasAlpha = hasAlpha
+        clipID = clip.id
         self.cube = cube
         self.color = color
+        camera = color.isLog ? SourceColor.Camera(clip.grade) : SourceColor.Camera()
         transform = clip.transform.flatMap { $0.isIdentity ? nil : $0 }
         // Titles and sound have no effects.
         let effects = clip.kind == .video || clip.kind == .image || clip.kind == .solid
         mask = effects ? clip.mask.flatMap { $0.on ? $0 : nil } : nil
         greenScreen = effects ? clip.greenScreen.flatMap { $0.on ? $0 : nil } : nil
+        grain = effects ? clip.grain.flatMap { $0.on && $0.amount > 0 ? $0 : nil } : nil
+        blend = effects ? clip.blend.flatMap { $0.on && !$0.isNeutral ? $0 : nil } : nil
         // The mask's own shadow (a Drop Shadow added before there was one is still drawn).
         dropShadow = effects ? (mask?.dropShadow ?? clip.dropShadow.flatMap { $0.on ? $0 : nil }) : nil
         let footage = clip.kind == .video || clip.kind == .image
@@ -95,6 +112,7 @@ struct RenderLayer {
         if fadeOut > 0 { o = min(o, outCurve.apply((fadeEnd - ft) / fadeOut)) }
         if let r = reveal, r.kind != .wipe { o *= r.progress(t) }
         if let c = conceal { o *= 1 - c.progress(t) }
+        if let blend { o *= blend.opacity / 100 }
         return max(0, min(1, o))
     }
 
@@ -108,7 +126,9 @@ struct RenderLayer {
     /// True when this layer is 100% opaque and covers every pixel of `canvas` at time `t`,
     /// allowing the compositor to skip decoding and rendering all layers underneath it.
     func occludesCanvas(at t: Double, opacity: Double) -> Bool {
-        guard fillsCanvas, opacity >= 0.999, mask == nil, greenScreen == nil, dropShadow == nil, wipe(at: t) == nil else {
+        // A blend mode shows what's under it, so that's still drawn.
+        guard fillsCanvas, opacity >= 0.999, mask == nil, greenScreen == nil, dropShadow == nil, wipe(at: t) == nil,
+              (blend?.mode ?? .normal) == .normal else {
             return false
         }
         if let tf = transform?.at(t - fadeStart) {
@@ -129,6 +149,8 @@ final class TimelineInstruction: NSObject, AVVideoCompositionInstructionProtocol
     let passthroughTrackID = kCMPersistentTrackID_Invalid
     /// Bottom-most first.
     let layers: [RenderLayer]
+    /// Set for an export: told when a frame starts and finishes being drawn, so a slow one isn't taken for a stall.
+    var drawing: DrawingActivity?
 
     /// The sequence is laid out at this size, and the output is the window at `offset` within it
     /// (the same as the output, unless exporting to a different shape).
@@ -220,10 +242,13 @@ class TimelineCompositor: NSObject, AVVideoCompositing {
     }
 
     func startRequest(_ request: AVAsynchronousVideoCompositionRequest) {
+        let drawing = (request.videoCompositionInstruction as? TimelineInstruction)?.drawing
+        drawing?.begin()
         lock.lock()
         let gen = generation
         lock.unlock()
         queue.async { [weak self] in
+            defer { drawing?.end() }
             guard let self else { return }
             self.lock.lock()
             let stale = gen != self.generation
@@ -267,23 +292,44 @@ class TimelineCompositor: NSObject, AVVideoCompositing {
     }
 
     private static func compose(_ instruction: TimelineInstruction, request: AVAsynchronousVideoCompositionRequest) -> CIImage {
-        let t = request.compositionTime.seconds + 1e-4
+        let sourceTime = request.compositionTime.seconds
+        let t = sourceTime + RenderLayer.cutTolerance
         // HDR: the frame's values as they are; what they mean (HLG or Rec.709) is said per layer below.
         let raw: [CIImageOption: Any]? = instruction.hdr ? [.colorSpace: NSNull()] : nil
+        var pictures: [UUID: CIImage] = [:]
+        defer { lastLock.lock(); last = (t, pictures); lastLock.unlock() }
         return compose(instruction, at: t, output: request.renderContext.size) { _, layer in
             let buffer: CVPixelBuffer?
             switch layer.source {
             case .track(let id, _): buffer = request.sourceFrame(byTrackID: id)
-            case .reversed(let frames, _, let limit, let clock, let length): buffer = frames.frame(before: length - clock.source(at: t - 1e-4), limit: limit)
-            case .decoded(let frames, _, let limit, let clock): buffer = frames.frame(at: clock.source(at: t - 1e-4), limit: limit)
+            case .reversed(let frames, _, let limit, let clock, let length): buffer = frames.frame(before: length - clock.source(at: sourceTime), limit: limit)
+            case .decoded(let frames, _, let limit, let clock): buffer = frames.frame(at: clock.source(at: sourceTime), limit: limit)
             default: buffer = nil
             }
-            return buffer.map { CIImage(cvPixelBuffer: $0, options: raw) }
+            let image = buffer.map { CIImage(cvPixelBuffer: $0, options: raw) }
+            pictures[layer.clipID] = image
+            return image
         }
+    }
+
+    /// The last frame's pictures, by clip, as they came from the files: a grade changed while paused redraws them
+    /// at once instead of waiting for the frame to be decoded again.
+    private static let lastLock = NSLock()
+    nonisolated(unsafe) private static var last: (time: Double, pictures: [UUID: CIImage])?
+    static var lastPictures: (time: Double, pictures: [UUID: CIImage])? {
+        lastLock.lock(); defer { lastLock.unlock() }
+        return last
     }
 
     /// The frame at timeline time `t`: every layer showing then, bottom first. `picture` gives a video
     /// layer's own frame, as it comes from the file (the player's decoded frame, or a scrub frame).
+    /// A layer's picture on what's under it: over it, or blended with it by its blend mode (its opacity is in its
+    /// alpha already, so a half-opaque blend is half the way from what's under it to the blend, as Photoshop's).
+    static func place(_ image: CIImage, over base: CIImage, _ blend: ClipBlend?) -> CIImage {
+        guard let filter = blend?.mode.filter else { return image.composited(over: base) }
+        return image.applyingFilter(filter, parameters: [kCIInputBackgroundImageKey: base])
+    }
+
     static func compose(_ instruction: TimelineInstruction, at t: Double, output: CGSize,
                         picture: (Int, RenderLayer) -> CIImage?) -> CIImage {
         let size = instruction.canvas
@@ -319,7 +365,7 @@ class TimelineCompositor: NSObject, AVVideoCompositing {
                 let e = src.extent
                 guard e.width > 0, e.height > 0 else { continue }
                 let s = min(size.width / e.width, size.height / e.height)
-                if instruction.upscale, s > 1.01,
+                if instruction.upscale, !layer.hasAlpha, s > 1.01,
                    let up = Upscaler.shared.upscale(src.transformed(by: CGAffineTransform(translationX: -e.minX, y: -e.minY)),
                                                     to: CGSize(width: e.width * s, height: e.height * s), slot: index, context: context) {
                     // Enlarged with detail rebuilt, then centred as the plain fit would be.
@@ -332,7 +378,7 @@ class TimelineCompositor: NSObject, AVVideoCompositing {
                     image = src.transformed(by: CGAffineTransform(a: s, b: 0, c: 0, d: s, tx: tx, ty: ty))
                 }
                 // After scaling, so a 4K source is converted at the output's size.
-                image = layer.color.toRec709(image)
+                image = layer.color.toRec709(image, camera: layer.camera)
                 // HDR: HDR clips are HLG (PQ arrives as HLG); SDR and Log (Rec.709 by now) go in at standard white.
                 if instruction.hdr { image = image.matchedToWorkingSpace(from: layer.color.isHDR ? hlg : rec709) ?? image }
             case .image(let img):
@@ -356,6 +402,9 @@ class TimelineCompositor: NSObject, AVVideoCompositing {
                     .concatenating(CGAffineTransform(translationX: cx + tf.x * size.width, y: cy - tf.y * size.height))
                 image = image.transformed(by: m)
             }
+            // Grain before the grade, as film's is in the picture before it's printed or graded: a warm grade warms
+            // it and the contrast shapes it. Where the clip is in the frame, so it's the same size on a smaller clip.
+            if let grain = layer.grain { image = ClipEffects.grain(image, grain, at: t, canvas: size) }
             // Grade and Hue/Saturation/Levels: in HDR, convert to HLG once around both cubes instead of twice.
             if layer.cube != nil || layer.adjust != nil {
                 let clipBounds = image.extent
@@ -390,11 +439,11 @@ class TimelineCompositor: NSObject, AVVideoCompositing {
                 ])
             }
             if let base = out {
-                out = image.composited(over: base)
+                out = Self.place(image, over: base, layer.blend)
             } else if layer.occludesCanvas(at: t, opacity: opacity) {
                 out = image
             } else {
-                out = image.composited(over: CIImage(color: .black).cropped(to: frame))
+                out = Self.place(image, over: CIImage(color: .black).cropped(to: frame), layer.blend)
             }
         }
         var composed = out ?? CIImage(color: .black).cropped(to: frame)
